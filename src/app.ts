@@ -1,4 +1,5 @@
 import { CHAPTERS, PAGES, pagesFor, type Page } from './content/pages'
+import { fetchDesk } from './desk-files'
 import { clamp, Journey, range, STAGE } from './journey'
 import type { Stage } from './stage/stage'
 import { dialogs } from './ui/dialogs'
@@ -133,6 +134,7 @@ export async function start() {
   const want = location.hash.slice(1)
   if (!webgl || want === 'read') { read.open(); root.classList.add('ready'); if (!webgl) { if (want) read.goto(want); return } }
 
+  fetchDesk()
   const fonts = ['600 50px "Kufam Variable"', '400 24px Hand'].map((f) => document.fonts.load(f, 'Aa'))
   const [{ Stage: S }] = await Promise.all([import('./stage/stage'), Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 2500))])])
   try { stage = new S(ui.canvas, layout.view.w < 700) } catch (err) { console.warn('3D is unavailable, showing the reading view', err); read.open(want || undefined); root.classList.add('ready'); return }
