@@ -8,10 +8,13 @@ import { C } from '../palette'
  *
  *   noise   two small tiling 3D textures, made on the graphics card at start-up (nothing to download)
  *   march   low resolution, a slightly different sample position every frame
- *   settle  frames are averaged along the camera's movement, which removes the grain
+ *   settle  frames gather into a picture four times as detailed, following the camera and the wind
  *   compose drawn over the scene, passing in front of or behind the ribbon correctly
  */
 const QUAD = 'out vec2 uv0; void main(){ uv0 = position.xy*.5+.5; gl_Position = vec4(position.xy,0.,1.); }'
+
+/** units a second, along x and z */
+const WIND = [0.42, 0.16]
 
 const NOISE = /* glsl */ `
 precision highp float; precision highp int;
@@ -39,7 +42,7 @@ const vec3 SUN = normalize(vec3(-.50,.52,-.70));
 const float FAR = 420.;
 
 float field(vec3 p, float t, bool fine){
-  vec3 wind = vec3(uTime*.42, 0., uTime*.16);
+  vec3 wind = vec3(uTime*WINDX, 0., uTime*WINDZ);
   float d;
   if(p.y > 12.){                                                       // the sea of cloud
     vec3 q = p - wind;
@@ -96,18 +99,22 @@ void main(){
   for(int k=0;k<2;k++){
     if(k == (org.y < 12. ? 1 : 0) && org.y < 21. && dir.y < 0.) continue;
     float a = span[k].x, b = min(span[k].y, ground); if(b <= a || T < .02) continue;
-    float L = b-a, K = clamp(log(1.+L/14.)*1.35, .05, 5.), E = exp(K)-1.; float prev = a;
+    // long strides through clear air, short ones inside a cloud; both grow with distance
+    float t = a + dither*(FINE + GROW*a), leap = 0.; int clear = 3;
     for(int i=0;i<STEPS;i++){
-      float x = (float(i)+dither)/float(STEPS), t = a + L*(exp(K*x)-1.)/E, dt = L*K*exp(K*x)/E/float(STEPS);
+      if(t >= b) break;
       if(!passed && t > rb){ passed = true; fcol = col; fT = T; }
-      vec3 p = org + dir*t; float d = field(p, t, true); if(d <= .002) continue;
+      float dt = FINE + GROW*t; vec3 p = org + dir*t; float d = field(p, t, true);
+      if(d <= .002){ clear++; leap = clear > 3 ? dt*1.6 : 0.; t += dt + leap; continue; }
+      if(leap > 0.){ t -= leap; leap = 0.; clear = 1; continue; }         // a stride went past the edge: go back and take it slowly
+      clear = 0;
       d *= smoothstep(.4, 5., t);                                       // the lens is never pressed against a cloud
       float od = 0., s = .9, q = 0.; for(int m=0;m<LIGHT;m++){ q += s; od += field(p + SUN*q, t + 60., false)*s; s *= 1.75; }
       float tau = od*.62;
       float lit = .62*exp(-tau) + .27*exp(-tau*.28) + .11*exp(-tau*.06);
       float powder = 1.-exp(-(d*2.5+tau*1.4)), sunny = lit*mix(.70+.30*powder, 1., .35+.65*max(c,0.))*(.82+.30*phase);
       float hi = p.y > 12. ? smoothstep(20.,41.,p.y) : smoothstep(-8.,4.,p.y), open = exp(-d*1.6);
-      vec3 shade = mix(vec3(.835,.665,.735), vec3(.540,.660,.845), clamp(hi*.95+open*.15,0.,1.));
+      vec3 shade = mix(vec3(.850,.700,.765), vec3(.625,.735,.890), clamp(hi*.95+open*.15,0.,1.));
       vec3 light = mix(vec3(1.,.985,.968), vec3(1.,.925,.865), glow);
       vec3 e = mix(shade, light, smoothstep(-.06, .80, sunny));
       e = mix(e, vec3(.990,.970,.972), .80*exp(-t/16.));                 // light scattered all around you inside the cloud
@@ -116,6 +123,7 @@ void main(){
       float al = 1.-exp(-d*dt*2.1); al *= 1.-smoothstep(FAR*.55, FAR, t);
       col += T*al*e; zsum += T*al*t; zw += T*al; T *= 1.-al;
       if(T < .02) break;
+      t += dt;
     }
   }
   if(!passed){ fcol = col; fT = T; }
@@ -125,17 +133,25 @@ void main(){
 
 const SETTLE = /* glsl */ `
 precision highp float; in vec2 uv0; layout(location=0) out vec4 oAll; layout(location=1) out vec4 oFront;
-uniform sampler2D uAll, uFront, uDepth, uOldAll, uOldFront; uniform mat4 uCam, uPrev; uniform vec2 uTan, uPx; uniform float uKeep;
-vec4 merge(sampler2D now, sampler2D old, vec2 at, float keep, float far){
-  vec4 c = texture(now, uv0), m = c, m2 = c*c;
-  float r = 1. + far*.9; for(int x=-1;x<2;x++) for(int y=-1;y<2;y++) if(x!=0||y!=0){ vec4 s = texture(now, uv0+vec2(x,y)*uPx*r); m += s; m2 += s*s; }
-  m /= 9.; vec4 sd = sqrt(max(m2/9.-m*m, 0.)); vec4 h = clamp(texture(old, at), m-sd*2.1-.006, m+sd*2.1+.006);
-  return mix(mix(c,m,mix(SOFT,1.,far)), h, keep); }
+uniform sampler2D uAll, uFront, uDepth, uThread, uOldAll, uOldFront; uniform mat4 uCam, uPrev; uniform vec2 uTan, uPx, uJit; uniform vec3 uBlow; uniform float uKeep, uStill;
+// every frame looks through slightly different points; each point adds its detail to the larger picture kept here
+vec4 merge(sampler2D now, sampler2D old, vec2 near, vec2 at, float conf, float keep, float far){
+  vec4 c = texture(now, near), m = c, m2 = c*c;
+  for(int x=-1;x<2;x++) for(int y=-1;y<2;y++) if(x!=0||y!=0){ vec4 s = texture(now, near+vec2(x,y)*uPx); m += s; m2 += s*s; }
+  m /= 9.; vec4 sd = sqrt(max(m2/9.-m*m, 0.))*mix(1.5, 3.2, uStill) + mix(.008, .03, uStill); 
+  vec4 h = texture(old, at)-m, o = abs(h)/sd; h = m + h/max(1., max(max(o.r,o.g),max(o.b,o.a))); // pulled in as a whole: colour and cover must stay a pair, or edges go dark
+  c = mix(texture(now, uv0-uJit), c, keep*(1.-far*.7)*uStill); c = mix(c, m, mix(mix(.5, SOFT, uStill), .75, far));
+  return mix(c, h, keep*(1.-(1.-keep)*(conf*1.7-.7))); }
 void main(){
-  vec3 w = (uCam*vec4(normalize(vec3((uv0*2.-1.)*uTan,-1.))*texture(uDepth,uv0).r,1.)).xyz; vec4 q = uPrev*vec4(w,1.); vec2 at = q.xy/q.w*.5+.5;
+  vec2 near = (floor((uv0-uJit)/uPx)+.5)*uPx, off = (uv0-uJit-near)/uPx; float conf = exp(-3.2*dot(off,off));
+  vec2 e = uPx*1.5; float z = (texture(uDepth,uv0+e).r + texture(uDepth,uv0-e).r + texture(uDepth,uv0+vec2(e.x,-e.y)).r + texture(uDepth,uv0+vec2(-e.x,e.y)).r)*.25;
+  vec3 w = (uCam*vec4(normalize(vec3((uv0*2.-1.)*uTan,-1.))*z,1.)).xyz; w -= uBlow*(w.y > 12. ? 1. : .55); // the cloud was a little upwind a moment ago
+  vec4 q = uPrev*vec4(w,1.); vec2 at = q.xy/q.w*.5+.5;
   float keep = q.w > 0. && all(greaterThan(at,vec2(0.))) && all(lessThan(at,vec2(1.))) ? uKeep : 0.;
-  float far = smoothstep(45.,110.,texture(uDepth,uv0).r);
-  oAll = merge(uAll,uOldAll,at,keep,far); oFront = merge(uFront,uOldFront,at,keep,far); }`
+  float far = smoothstep(45.,110.,z);
+  oAll = merge(uAll,uOldAll,near,at,conf,keep,far);
+  vec2 r = uPx*2.5; float ribbon = min(min(texture(uThread,uv0).r, min(texture(uThread,uv0+r).r, texture(uThread,uv0-r).r)), min(texture(uThread,uv0+vec2(r.x,-r.y)).r, texture(uThread,uv0+vec2(-r.x,r.y)).r));
+  oFront = ribbon < 390. ? merge(uFront,uOldFront,near,at,conf,keep,far) : oAll; }`
 
 const COPY = 'precision highp float; in vec2 uv0; layout(location=0) out vec4 a; layout(location=1) out vec4 b; uniform sampler2D uA, uB; void main(){ a = texture(uA,uv0); b = texture(uB,uv0); }'
 
@@ -164,7 +180,7 @@ export class Clouds {
   private thread = new THREE.WebGLRenderTarget(4, 4, { type: THREE.HalfFloatType, format: THREE.RedFormat, minFilter: THREE.NearestFilter, magFilter: THREE.NearestFilter })
   private threadScene = new THREE.Scene()
   private passScene = new THREE.Scene(); private passCam = new THREE.Camera(); private quad: THREE.Mesh
-  private marched = target(3); private kept = [target(2), target(2)]; private flip = 0
+  private marched = target(3); /** the picture on show: finer than what one frame can march */ private kept = [target(2), target(2)]; private flip = 0; private then = 0; private seen = new THREE.Vector3()
   private march: THREE.ShaderMaterial; private settle: THREE.ShaderMaterial; private copy: THREE.ShaderMaterial; private compose: THREE.ShaderMaterial; private sheet: THREE.Mesh
   private shape?: THREE.WebGL3DRenderTarget; private detail?: THREE.WebGL3DRenderTarget
   private prev = new THREE.Matrix4(); private frame = 0; private age = 0
@@ -183,9 +199,9 @@ export class Clouds {
     }))
     this.sky.renderOrder = -10; this.group.add(this.sky)
     const pass = (fragmentShader: string, uniforms: Record<string, THREE.IUniform>, defines = {}) => new THREE.ShaderMaterial({ glslVersion: THREE.GLSL3, vertexShader: QUAD, fragmentShader, uniforms, defines, depthTest: false, depthWrite: false })
-    const cam = u(new THREE.Matrix4()), tan = u(new THREE.Vector2()), px = u(new THREE.Vector2())
-    this.march = pass(MARCH, { uShape: u(null), uDetail: u(null), uThread: u(this.thread.texture), uCam: cam, uTan: tan, uJit: u(new THREE.Vector2()), uPx: px, uTime: u(0), uSeed: u(0), uMist: u(1), uPart: u(0) }, { STEPS: small ? 60 : 96, LIGHT: small ? 4 : 5 })
-    this.settle = pass(SETTLE, { uAll: u(this.marched.textures[0]), uFront: u(this.marched.textures[1]), uDepth: u(this.marched.textures[2]), uOldAll: u(null), uOldFront: u(null), uCam: cam, uPrev: u(this.prev), uTan: tan, uPx: px, uKeep: u(0) }, { SOFT: small ? '.5' : '.32' })
+    const cam = u(new THREE.Matrix4()), tan = u(new THREE.Vector2()), px = u(new THREE.Vector2()), jit = u(new THREE.Vector2())
+    this.march = pass(MARCH, { uShape: u(null), uDetail: u(null), uThread: u(this.thread.texture), uCam: cam, uTan: tan, uJit: jit, uPx: px, uTime: u(0), uSeed: u(0), uMist: u(1), uPart: u(0) }, { STEPS: small ? 110 : 150, FINE: small ? '.42' : '.36', GROW: small ? '.025' : '.018', LIGHT: small ? 4 : 5, WINDX: WIND[0].toFixed(3), WINDZ: WIND[1].toFixed(3) })
+    this.settle = pass(SETTLE, { uAll: u(this.marched.textures[0]), uFront: u(this.marched.textures[1]), uDepth: u(this.marched.textures[2]), uThread: u(this.thread.texture), uBlow: u(new THREE.Vector3()), uStill: u(1), uJit: jit, uOldAll: u(null), uOldFront: u(null), uCam: cam, uPrev: u(this.prev), uTan: tan, uPx: px, uKeep: u(0) }, { SOFT: small ? '.16' : '.12' })
     this.copy = pass(COPY, { uA: u(null), uB: u(null) })
     this.compose = pass(COMPOSE, { uAll: u(null), uFront: u(null), uThread: u(this.thread.texture), uFade: u(1), uPx: px })
     Object.assign(this.compose, { transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendEquation: THREE.AddEquation })
@@ -238,14 +254,17 @@ export class Clouds {
   ease() { if (this.budget < 60_000) return false; this.budget *= 0.7; return true }
   unease() { this.budget /= 0.7 }
   restart() { this.born = -1 }
-  get size() { return [this.marched.width, this.marched.height] }
+  /** another view is about to be drawn unseen: remember this one */
+  freeze() { return [this.born, this.age, this.then] as const }
+  thaw([born, age, then]: readonly [number, number, number]) { this.born = born; this.age = age; this.then = then }
+  get size() { return [this.marched.width, this.marched.height, this.kept[0].width, this.kept[0].height] }
 
   /** change the picture size and carry what has been gathered so far across, so nothing flickers */
-  private refit(r: THREE.WebGLRenderer, w: number, h: number) {
-    const old = this.kept[this.flip], same = Math.abs(old.width / old.height - w / h) < 0.02
-    this.marched.setSize(w, h)
-    if (!same || !this.age) { this.kept.forEach((t) => t.setSize(w, h)); this.age = 0; return }
-    const next = [target(2), target(2)]; next.forEach((t) => t.setSize(w, h))
+  private refit(r: THREE.WebGLRenderer, w: number, h: number, W: number, H: number) {
+    const old = this.kept[this.flip], same = Math.abs(old.width / old.height - W / H) < 0.02
+    this.marched.setSize(w, h); if (old.width === W && old.height === H) return
+    if (!same || !this.age) { this.kept.forEach((t) => t.setSize(W, H)); this.age = 0; return }
+    const next = [target(2), target(2)]; next.forEach((t) => t.setSize(W, H))
     this.copy.uniforms.uA.value = old.textures[0]; this.copy.uniforms.uB.value = old.textures[1]; this.draw(r, this.copy, next[this.flip])
     this.kept.forEach((t) => t.dispose()); this.kept = next
   }
@@ -262,18 +281,22 @@ export class Clouds {
     if (!this.shape) this.makeNoise(r)
     r.getDrawingBufferSize(this.res); const { x: W, y: H } = this.res, k = Math.min(1, Math.sqrt(this.budget / (W * H))), w = Math.max(2, Math.round(W * k)), h = Math.max(2, Math.round(H * k))
     if (this.thread.width !== W || this.thread.height !== H) this.thread.setSize(W, H)
-    if (this.marched.width !== w || this.marched.height !== h) this.refit(r, w, h)
+    const big = Math.min(W / w, 2), kw = Math.round(w * big), kh = Math.round(h * big)
+    if (this.marched.width !== w || this.marched.height !== h || this.kept[0].width !== kw || this.kept[0].height !== kh) this.refit(r, w, h, kw, kh)
     r.setRenderTarget(this.thread); r.render(this.threadScene, cam)
     const m = this.march.uniforms, s = this.settle.uniforms, t = Math.tan((cam.fov * Math.PI) / 360)
     m.uCam.value.copy(cam.matrixWorld); m.uTan.value.set(t * cam.aspect, t); m.uPx.value.set(1 / w, 1 / h)
+    const time = m.uTime.value as number, dt = Math.min(Math.max(time - this.then, 0), 0.2); this.then = time
+    s.uBlow.value.set(WIND[0] * dt, 0, WIND[1] * dt)
+    s.uStill.value = 1 - Math.min(1, this.seen.distanceTo(cam.position) * 5); this.seen.copy(cam.position)
     // the first picture, and a still one, is averaged on the spot
-    for (let n = still || !this.frame ? (this.small ? 8 : 12) : 1, i = 0; i < n; i++) {
+    for (let n = still || !this.frame ? 14 : 1, i = 0; i < n; i++) {
       this.frame++; const f = this.frame % 1024, hal = (b: number) => { let v = 0, q = 1, a = (f % 16) + 1; while (a) { q /= b; v += q * (a % b); a = Math.floor(a / b) } return v - 0.5 }
       m.uSeed.value = (f * 0.61803399) % 1; m.uJit.value.set(hal(2) / w, hal(3) / h)
       this.draw(r, this.march, this.marched)
       const old = this.kept[this.flip], now = this.kept[1 - this.flip]
-      s.uOldAll.value = old.textures[0]; s.uOldFront.value = old.textures[1]; s.uKeep.value = Math.min(0.9, this.age / (this.age + 1)); this.age++
-      if (i) this.prev.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse)
+      s.uOldAll.value = old.textures[0]; s.uOldFront.value = old.textures[1]; s.uKeep.value = Math.min(0.88 + 0.06 * s.uStill.value, this.age / (this.age + 1)); this.age++
+      if (i) { this.prev.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse); s.uBlow.value.set(0, 0, 0) }
       this.draw(r, this.settle, now); this.flip = 1 - this.flip
     }
     this.prev.multiplyMatrices(cam.projectionMatrix, cam.matrixWorldInverse)

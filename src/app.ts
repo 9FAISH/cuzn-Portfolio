@@ -25,10 +25,10 @@ export async function start() {
   const stepOf = (id: string) => { const i = list.findIndex((p) => p.id === id); return i < 0 ? -1 : single() ? i : i >> 1 }
   const pagesAt = (s: number) => (single() ? [list[s]] : [list[2 * s], list[2 * s + 1]])
   const isOpen = () => j.open > 0.5
-  const pages = pager(ui, (d) => turn(d))
+  const pages = pager(ui)
 
   function turn(d: number) {
-    if (!isOpen()) { if (d > 0) j.goTo(0); return }
+    if (!isOpen()) { if (d > 0) j.unfold(); return }
     j.goTo(j.currentPage + d)
   }
 
@@ -55,7 +55,7 @@ export async function start() {
     layout = measure(); root.dataset.mode = layout.mode
     if (read.on) read.resize()
     const { fmt } = layout.view, changed = first || before.set !== fmt.set || before.single !== fmt.single
-    if (changed) { list = pagesFor(fmt.set).filter((p) => !fmt.single || !p.only); steps = single() ? list.length : list.length / 2; pages.layout(list) }
+    if (changed) { list = pagesFor(fmt.set).filter((p) => !fmt.single || !p.only); steps = single() ? list.length : list.length / 2; pages.layout() }
     j.layout(layout.screen, steps, layout.step)
     if (stage) {
       if (changed) stage.setBook(fmt, list.map((p) => p.id), CHAPTERS.map((c) => ({ label: c.tab, color: c.color, ink: c.ink, page: list.findIndex((p) => p.id === c.page) })))
@@ -64,7 +64,7 @@ export async function start() {
     if (!first && !read.on && (changed || screen !== layout.screen)) { if (was) j.goTo(stepOf(was)); else scrollTo({ top: u * layout.screen, behavior: 'instant' }) }
   }
   let sharp = false // the open book has its own setting, so turning a page never resizes the picture
-  let bookQuality = 1
+  let bookQuality = 1 // found once, before the book is seen; the picture never changes size while a page turns
   const dpr = () => { const { w, h } = layout.view; return Math.max(1, Math.min(devicePixelRatio, 2, Math.sqrt(6.2e6 / (w * h))) * (sharp ? bookQuality : 1)) }
   const sharpen = (on: boolean) => { if (on === sharp) return; const a = dpr(); sharp = on; if (stage && dpr() !== a) redraw() }
 
@@ -72,19 +72,65 @@ export async function start() {
   let down: { x: number; y: number; t: number } | null = null, swiped = false
   addEventListener('pointerdown', (e) => { down = e.isPrimary && !document.querySelector('dialog[open]') && !read.on ? { x: e.clientX, y: e.clientY, t: e.timeStamp } : null; swiped = false }, { passive: true })
   addEventListener('pointerup', (e) => {
-    if (!down) return
+    if (!down || (e.pointerType === 'touch' && grip?.own)) { down = null; return }
     const dx = e.clientX - down.x, dy = e.clientY - down.y; down = null
     if (Math.abs(dx) > 44 && Math.abs(dx) > Math.abs(dy) * 1.6) { swiped = true; turn(dx < 0 ? 1 : -1); setTimeout(() => (swiped = false), 60) }
   })
-  const fingers = (e: TouchEvent) => { if (e.touches.length) j.held = true; else j.release(performance.now()) }
-  for (const n of ['touchstart', 'touchend', 'touchcancel'] as const) addEventListener(n, fingers, { passive: true })
+  /* touch: outside the book the page scrolls as usual; in the open book the finger holds the paper */
+  let grip: { x: number; y: number; own: boolean; side: boolean; trail: [t: number, d: number][] } | null = null, turned = false
+  /** a finger (or two on a trackpad) pulls the leaf sideways: its edge goes where the hand goes */
+  const pull = (x0: number, y0: number, x: number, y: number) => {
+    const { w, bottom, top, h, fmt, pageScale } = layout.view, pw = fmt.w * pageScale, ph = fmt.h * pageScale, spine = fmt.single ? (w - pw) / 2 : w / 2, d = (x0 - x) / pw
+    const from = Math.abs(x0 - spine) / pw, now = (x - spine) / pw, row = clamp((y0 - top - (h - top - bottom - ph) / 2) / ph)
+    // onward the leaf leaves from its edge; back, on a single page, it comes in from the left to meet the finger
+    const over = d > 0 || !fmt.single ? (Math.abs(d) / Math.max(from, 0.4)) / 2 : (clamp((1 + now) / 2, 0, 0.98)) * clamp(-d / 0.22)
+    turned = true; j.drag((x0 - x) / w, performance.now(), { over, at: row > 0.62 ? 1 : row < 0.2 ? 0 : row, drift: clamp((y - y0) / ph, -0.45, 0.45) })
+  }
+  const zoomed = () => (visualViewport?.scale ?? 1) > 1.01
+  addEventListener('touchstart', (e) => {
+    if (grip?.own) j.drop(0, performance.now()) // a second finger, or a lift the phone never reported
+    j.touch(); grip = null
+    if (e.touches.length > 1 || !stage || read.on || zoomed() || document.querySelector('dialog[open]')) return
+    grip = { x: e.touches[0].clientX, y: e.touches[0].clientY, own: false, side: false, trail: [] }
+  }, { passive: true })
+  addEventListener('touchmove', (e) => {
+    if (!grip || e.touches.length > 1 || (!grip.own && (!j.inBook || !e.cancelable))) return
+    if (e.cancelable) e.preventDefault()
+    const { clientX: x, clientY: y } = e.touches[0], dx = grip.x - x, dy = grip.y - y
+    if (!grip.own) { if (Math.hypot(dx, dy) < 7) return; grip.own = true; grip.side = Math.abs(dx) > Math.abs(dy); grip.x = x; grip.y = y; grip.trail = [[e.timeStamp, 0]]; if (grip.side) pull(x + Math.sign(dx) * 0.01, y, x, y); else j.drag(1e-4 * Math.sign(dy), performance.now()); return }
+    const d = (grip.side ? dx / layout.view.w : dy / layout.screen); grip.trail.push([e.timeStamp, d]); if (grip.trail.length > 6) grip.trail.shift()
+    if (grip.side) pull(grip.x, grip.y, x, y); else j.drag(d, performance.now())
+  }, { passive: false })
+  const lift = (e: TouchEvent) => {
+    if (e.touches.length) return
+    if (!grip?.own) { j.release(performance.now()); return }
+    const now = e.timeStamp, tr = grip.trail, b = tr[tr.length - 1], a = tr.find(([t], i) => b[0] - t < 90 || i === tr.length - 2) ?? b
+    j.drop(e.type === 'touchend' && b[0] > a[0] && now - b[0] < 90 ? (b[1] - a[1]) / Math.max(0.012, (b[0] - a[0]) / 1000) : 0, performance.now())
+    swiped = true; setTimeout(() => { swiped = false }, 60); setTimeout(() => { grip = null }, 0)
+  }
+  addEventListener('touchend', lift, { passive: true }); addEventListener('touchcancel', lift, { passive: true })
+  addEventListener('keydown', () => j.free())
+  // two fingers sideways on a trackpad take the leaf along in the same way; one swipe, one page
+  let slide = 0, slideTimer = 0, slideOff = 0, pace: [t: number, d: number][] = []
+  addEventListener('wheel', (e) => {
+    j.free(); const now = performance.now()
+    if (!stage || read.on || e.ctrlKey || !j.inBook || document.querySelector('dialog[open]')) return
+    if (!slideTimer && Math.abs(e.deltaX) <= Math.abs(e.deltaY)) return
+    e.preventDefault(); if (now < slideOff) { slideOff = now + 160; return } // the tail of a swipe that has already let go
+    const { w } = layout.view; slide += clamp(e.deltaX, -90, 90); pace.push([now, slide / w]); if (pace.length > 6) pace.shift()
+    const x0 = slide > 0 ? w * 0.86 : w * 0.14; pull(x0, layout.view.h * 0.7, x0 - slide, layout.view.h * 0.7)
+    clearTimeout(slideTimer); slideTimer = window.setTimeout(() => {
+      const a = pace[0], b = pace[pace.length - 1]; j.drop(b[0] > a[0] ? (b[1] - a[1]) / ((b[0] - a[0]) / 1000) : Math.sign(slide), performance.now())
+      slide = 0; slideTimer = 0; pace = []; slideOff = performance.now() + 160
+    }, 90)
+  }, { passive: false })
   addEventListener('click', (e) => { if (swiped) { e.preventDefault(); e.stopPropagation() } }, true)
   ui.canvas.addEventListener('click', (e) => {
     if (!stage || swiped) return
     const tab = j.open > 0.98 ? stage.pickTab(e.clientX, e.clientY) : null
     if (tab !== null) { j.goTo(single() ? tab : tab >> 1); return }
     if (!stage.pickBook(e.clientX, e.clientY)) return
-    if (!isOpen()) { if (j.cam > STAGE.arrive - 0.6) j.goTo(0); return } // tap the cover to open it
+    if (!isOpen()) { if (j.cam > STAGE.arrive - 0.6) j.unfold(); return } // tap the cover to open it
     turn(e.clientX > layout.view.w / 2 ? 1 : -1) // tap the paper to turn it
   })
   addEventListener('keydown', (e) => {
@@ -99,19 +145,22 @@ export async function start() {
 
   /* ---- one loop; it only draws when something on the desk has changed ---- */
   const skyPace = new Pace(() => stage!.clouds.ease(), () => stage!.clouds.unease())
-  const bookPace = new Pace(() => { if (dpr() <= 1 || bookQuality < 0.6) return false; bookQuality -= 0.15; redraw(); return true }, () => { bookQuality += 0.15; redraw() })
   const redraw = () => { stage!.resize(layout.view, dpr()); stage!.render(j, performance.now() / 1000, mouse) } // resizing empties the canvas: fill it again at once
-  let lost = false, last = 0, hashed = '', shownIntro = -1, shownHint = ''
+  let lost = false, last = 0, unpacked = 0, hashed = '', shownIntro = -1, shownHint = ''
+  let told = 0
+  const coarse = matchMedia('(pointer: coarse)').matches
   function interfaceFor() {
     const sky = j.reduced ? (j.cam < 0.5 ? 1 : 0) : 1 - range(j.cam, 0.12, 0.62)
     if (sky !== shownIntro) { shownIntro = sky; ui.intro.style.opacity = String(sky); ui.intro.style.translate = `0 ${(1 - sky) * -40}px`; ui.intro.inert = sky < 0.5; ui.intro.style.visibility = sky ? '' : 'hidden' }
     const open = j.open > 0.6
     if (ui.pager.hidden === open) { ui.pager.hidden = !open; ui.book.hidden = !open }
-    const hint = j.open < 0.02 && j.write > 0.99 && j.cam > STAGE.approach - 0.1 ? 'cover' : ''
-    if (hint !== shownHint) { shownHint = hint; if (hint) ui.hint.textContent = matchMedia('(pointer: coarse)').matches ? 'scroll, or tap the cover to open it' : 'scroll, or click the cover to open it'; ui.hint.classList.toggle('on', !!hint) }
+    const hint = j.open < 0.02 && j.write > 0.99 && j.cam > STAGE.approach - 0.1 ? 'cover' : !turned && coarse && j.inBook && j.open === 1 && j.page < 0.02 && !document.querySelector('dialog[open]') ? 'turn' : ''
+    if (j.open > 0.9 && j.page > 0.5) turned = true
+    if (hint === 'turn' && !told) told = window.setTimeout(() => { turned = true; if (stage) stage.dirty = true }, 5000) // said once, then out of the way
+    if (hint !== shownHint) { shownHint = hint; if (hint) ui.hint.textContent = hint === 'turn' ? 'swipe left to turn the page' : coarse ? 'swipe, or tap the cover to open it' : 'scroll, or click the cover to open it'; if (hint) ui.hint.classList.toggle('low', hint === 'turn'); ui.hint.classList.toggle('on', !!hint) }
     if (!open) { hits.hide(); if (hashed) { hashed = ''; history.replaceState(null, '', location.pathname + location.search) } return }
     const s = j.currentPage, shown = pagesAt(s), still = Math.abs(j.page - s) < 0.002 && j.open > 0.995 && j.cam > STAGE.open - 0.01
-    pages.update(list, shown, s, steps)
+    pages.update(list, shown, steps)
     if (still && stage) {
       hits.show(layout.view.fmt.set, shown.map((page, i) => ({ page, rect: stage!.pageRect(!single() && i === 0 ? 'left' : 'right') })))
       const id = shown.at(-1)!.id
@@ -124,11 +173,13 @@ export async function start() {
     if (read.on || !stage || lost) return
     const moving = j.tick(dt, now), swayed = Math.abs(mouse.tx - mouse.x) > 0.002 && j.cam < STAGE.approach && !j.reduced
     if (swayed) mouse.x += (mouse.tx - mouse.x) * Math.min(1, dt * 4)
-    if (!(moving || swayed || stage.ambient(j) || stage.penMoving || stage.dirty)) { stage.book.settle(); return }
+    // pictures of coming pages are unpacked while nothing moves: at once in the resting book, now and then before it
+    if (!j.held && j.ready === 2 && (isOpen() ? !moving : j.resting && now - unpacked > 220)) { unpacked = now; stage.book.settle() }
+    if (!(moving || swayed || stage.ambient(j) || stage.penMoving || stage.dirty)) return
     sharpen(j.open > 0.97)
     stage.render(j, now / 1000, mouse); interfaceFor()
     // a device that cannot keep up gets fewer pixels, never a stutter
-    if (j.ready === 2 && j.cam < 2.4) { skyPace.frame(gap); bookPace.pause() } else if (sharp && moving) { bookPace.frame(gap); skyPace.pause() } else { skyPace.pause(); bookPace.pause() }
+    if (j.ready === 2 && j.cam < 2.4) skyPace.frame(gap); else skyPace.pause()
   }
 
   /* ---- begin ---- */
@@ -158,11 +209,12 @@ export async function start() {
     clearTimeout(giveUp); stage!.renderer.dispose()
     try { build(); await stage!.prepareSky(j); await stage!.prepareDesk(); lost = false } catch { read.open() }
   })
+  const ready = async () => { await stage!.prepareDesk(); bookQuality = stage!.rehearse(j) }
   await stage!.prepareSky(j)
   if (want && !read.on && PAGES.some((p) => p.id === want)) { j.goTo(stepOf(want)); hashed = want }
   const direct = j.open > 0 || !!hashed
-  if (direct) await stage!.prepareDesk()
+  if (direct) await ready()
   j.begin(direct ? 2 : 1); requestAnimationFrame((t) => { last = t; frame(t); root.classList.add('ready') })
-  if (!direct) { await new Promise((r) => setTimeout(r, 60)); await stage!.prepareDesk(); j.begin(2) }
+  if (!direct) { await new Promise((r) => setTimeout(r, 60)); await ready(); j.begin(2) }
   if (import.meta.env.DEV) Object.assign(window, { __z: { j, st: stage } })
 }

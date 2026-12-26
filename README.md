@@ -29,7 +29,7 @@ The clouds seen while the 3D loads are a still of the same sky. After changing t
 
 ## Where things are
 
-- `src/journey.ts` turns scroll into the story's stages, and limits how far one flick can go
+- `src/journey.ts` turns scroll and swipes into the story's stages. One swipe turns one page: right to left goes on, left to right goes back
 - `src/pace.ts` lowers the picture quality only on devices that gain from it
 - `src/view.ts` picks the composition for each screen
 - `src/stage/` sky, desk, book, pen, ribbon

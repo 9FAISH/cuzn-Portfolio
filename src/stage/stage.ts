@@ -35,7 +35,7 @@ export class Stage {
     r.shadowMap.enabled = true; r.shadowMap.type = THREE.PCFShadowMap; r.shadowMap.autoUpdate = false
     r.localClippingEnabled = true // the bookmark disappears between the sheets
     r.setClearColor(new THREE.Color(C.sky))
-    setTextureListener(() => { this.dirty = true; this.shadowStamp = '' })
+    setTextureListener(() => { this.dirty = true; this.shadowStamp = ''; this.artwork++ })
 
     const pm = new THREE.PMREMGenerator(r); this.env = pm.fromScene(new RoomEnvironment(), 0.04).texture; pm.dispose()
     this.scene.fog = new THREE.Fog(new THREE.Color('#EFE3E9'), 26, 74)
@@ -105,10 +105,75 @@ export class Stage {
     await done; show(true); this.dirty = true; this.shadowStamp = ''
   }
 
+  /**
+   * Turn a page once behind the still sky: everything the book needs is then compiled, and its cost is known.
+   * Returns how much of the full sharpness this device can turn pages at.
+   */
+  rehearse(j: Journey) {
+    const r = this.renderer, gl = r.getContext(), px = new Uint8Array(4), open = Object.assign(Object.create(j) as Journey, { cam: STAGE.open, write: 1, open: 1, page: 0.4, pan: 0 }), still = { x: 0, y: 0 }
+    const turn = (page: number) => { open.page = page; this.render(open, 0, still); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px) }
+    const seen = this.clouds.freeze(); turn(0); turn(0.4)
+    const t = performance.now(); turn(0.5); turn(0.6); turn(0.7); const ms = (performance.now() - t) / 3
+    this.clouds.thaw(seen); this.shadowStamp = ''; this.render(j, performance.now() / 1000, still)
+    return ms > 13 ? Math.max(0.6, Math.sqrt(13 / ms)) : 1
+  }
+
+  /**
+   * While the visitor reads, only the book moves. The desk around it is drawn once, kept as a picture, and laid
+   * under the book, so turning a page costs a phone or an upright tablet a handful of objects instead of a whole desk.
+   */
+  private plate?: { tex: THREE.FramebufferTexture; key: string; quad: THREE.Mesh }
+  private readingFrame(j: Journey) {
+    if (!this.calm || !this.view.fmt.single || this.penHold > 0 || this.penMoving) return false
+    const r = this.renderer, size = r.getDrawingBufferSize(new THREE.Vector2()), key = [size.x, size.y, this.camera.position.z.toFixed(4), this.artwork].join()
+    const feet = this.book.group.children.filter((o) => o.userData.contact && o.visible) // the shade at its foot belongs to the desk
+    const rest = [this.desk.group, this.pen.group, this.clouds.group, ...feet]
+    if (this.plate?.key !== key) {
+      if (j.page % 1) return false // a leaf in the air would leave its shadow behind
+      if (this.plate && (this.plate.tex.image.width !== size.x || this.plate.tex.image.height !== size.y)) { this.plate.tex.dispose(); this.plate.quad.removeFromParent(); (this.plate.quad.material as THREE.Material).dispose(); this.plate = undefined }
+      if (!this.plate) {
+        const tex = new THREE.FramebufferTexture(size.x, size.y), g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3))
+        const quad = new THREE.Mesh(g, new THREE.ShaderMaterial({ uniforms: { t: { value: tex } }, depthTest: false, depthWrite: false, vertexShader: 'varying vec2 u; void main(){ u = position.xy*.5+.5; gl_Position = vec4(position.xy,0.,1.); }', fragmentShader: 'varying vec2 u; uniform sampler2D t; void main(){ gl_FragColor = vec4(texture2D(t,u).rgb,1.); }' }))
+        quad.frustumCulled = false; quad.renderOrder = -100; quad.visible = false; this.scene.add(quad); this.plate = { tex, key, quad }
+      }
+      this.plate.key = key
+      r.shadowMap.needsUpdate = true; r.render(this.scene, this.camera) // everything, for the shadows
+      const near = [this.ribbon, ...this.book.group.children].filter((o) => o.visible && !o.userData.contact); for (const o of near) o.visible = false
+      r.render(this.scene, this.camera); r.copyFramebufferToTexture(this.plate.tex)
+      for (const o of near) o.visible = true
+      r.shadowMap.needsUpdate = true
+    }
+    for (const o of rest) o.visible = false
+    this.plate.quad.visible = true; r.render(this.scene, this.camera); this.plate.quad.visible = false
+    for (const o of rest) o.visible = true
+    return true
+  }
+  /** counts pictures that have arrived, so the kept desk is redrawn with them */
+  private artwork = 0
+
+  /** while reading, whatever the open book hides is not drawn, and what lies out of view throws no shadow */
+  private put: (() => void)[] = []; private calm = false
+  private quiet(on: boolean) {
+    if (on === this.calm) return; this.calm = on; this.shadowStamp = ''
+    if (!on) { for (const back of this.put) back(); this.put = []; return }
+    this.scene.updateMatrixWorld()
+    const { fmt, h, top, bottom } = this.view, glide = Math.max(0, fmt.h - (h - top - bottom) / this.read.s)
+    const f = new THREE.Frustum().setFromProjectionMatrix(new THREE.Matrix4().multiplyMatrices(this.camera.projectionMatrix, this.camera.matrixWorldInverse)), s = new THREE.Sphere(), b = new THREE.Box3()
+    const hidden = new THREE.Box3(new THREE.Vector3(fmt.single ? -fmt.w / 2 : -fmt.w, -9, -fmt.h / 2), new THREE.Vector3(fmt.single ? fmt.w / 2 : fmt.w, 0.4, fmt.h / 2)).expandByVector(new THREE.Vector3(-0.06, 0, -0.06))
+    for (const g of [this.desk.group, this.pen.group]) g.traverse((o) => {
+      const m = o as THREE.Mesh; if (!m.isMesh || !m.visible) return
+      if (!m.geometry.boundingBox) m.geometry.computeBoundingBox()
+      b.copy(m.geometry.boundingBox!).applyMatrix4(m.matrixWorld)
+      if (hidden.containsBox(b)) { m.visible = false; this.put.push(() => { m.visible = true }); return }
+      b.getBoundingSphere(s); s.radius += 0.3 + Math.max(0, b.max.y) + glide // room for the shadow it throws, and for a tall page gliding
+      if (m.castShadow && !f.intersectsSphere(s)) { m.castShadow = false; this.put.push(() => { m.castShadow = true }) }
+    })
+  }
+
   setBook(fmt: BookFormat, pages: string[], tabs: Tab[]) { this.book.build(fmt, pages, tabs); this.reflect() }
 
   resize(v: View, dpr: number) {
-    this.view = v
+    this.view = v; this.quiet(false)
     this.renderer.setPixelRatio(dpr); this.renderer.setSize(v.w, v.h, false)
     this.camera.aspect = v.w / v.h; this.camera.updateProjectionMatrix()
     const { fmt } = v, aspect = v.w / v.h, tall = aspect < 0.95
@@ -170,7 +235,7 @@ export class Stage {
     const settle = smooth(range(u, STAGE.arrive, STAGE.approach + 0.1))
     b.rotation.y = lerp(0.055, 0, settle)
     b.position.set(lerp(closedX * Math.cos(b.rotation.y), openX, o), 0.05, lerp(-closedX * Math.sin(b.rotation.y) * -1, 0, 1) * (1 - settle))
-    this.book.update(j.open, j.page, j.write)
+    this.book.update(j.open, j.page, j.write, j.hold)
     ;(this.ribbon.material as THREE.Material).clippingPlanes![0].constant = j.open > 0.01 ? -fmt.h / 2 : 99
 
     // pen: lifts from the desk, writes, returns
@@ -186,11 +251,11 @@ export class Stage {
     this.clouds.update(j.reduced ? 0 : time, this.camera.position, 1 - smooth(range(u, 3.1, 3.7)), smooth(range(u, 1.75, 2.55)))
     this.drawGobo(1 - smooth(range(u, STAGE.approach - 0.2, STAGE.write + 0.4)), j.reduced ? 0 : time)
 
+    this.camera.updateMatrixWorld(); this.quiet(u >= STAGE.open && j.open === 1)
     // shadows are only recomputed when something that casts one has moved
-    const stamp = [j.open, j.page, this.penHold, j.write < 1 && this.penHold > 0 ? j.write : 0, u < STAGE.approach + 0.2 ? Math.round(settle * 500) : 1].map((v) => v.toFixed(4)).join()
+    const stamp = [j.open, j.page, j.hold.drift, this.penHold, j.write < 1 && this.penHold > 0 ? j.write : 0, u < STAGE.approach + 0.2 ? Math.round(settle * 500) : 1].map((v) => v.toFixed(4)).join()
     if (stamp !== this.shadowStamp) { this.renderer.shadowMap.needsUpdate = true; this.shadowStamp = stamp }
-    this.camera.updateMatrixWorld(); this.clouds.before(this.renderer, this.camera, j.reduced)
-    this.renderer.render(this.scene, this.camera)
+    if (!this.readingFrame(j)) { this.clouds.before(this.renderer, this.camera, j.reduced); this.renderer.render(this.scene, this.camera) }
     this.dirty = false
   }
   private penRest = [2.6, 3.85, 0.7]

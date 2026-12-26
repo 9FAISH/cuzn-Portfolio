@@ -8,7 +8,9 @@ import { layoutTitle } from '../content/title-strokes'
 export interface BookFormat { w: number; h: number; set: 'wide' | 'tall'; single: boolean }
 export interface Tab { label: string; color: string; ink: string; page: number }
 
-const SEG = 26, ROWS = 7, BOARD = 0.055, BLOCK = 0.34
+interface Leaf { tex: THREE.Texture; ready: boolean; blob?: Blob; bmp?: ImageBitmap; gone?: boolean }
+
+const SEG = 36, ROWS = 24, BOARD = 0.055, BLOCK = 0.34
 
 /**
  * The sketchbook. A real stack of sheets: a hinged cover, two page blocks whose thickness
@@ -30,9 +32,8 @@ export class Book {
   private leafF!: THREE.Mesh; private leafB!: THREE.Mesh; private leafGeo!: THREE.BufferGeometry
   private inside!: THREE.Mesh; private footL!: THREE.Mesh
   private pages: string[] = []
-  private store = new Map<string, { tex: THREE.Texture; ready: boolean; waiting: boolean }>()
+  private store = new Map<string, Leaf>()
   private blank: THREE.Texture
-  private loader = new THREE.ImageBitmapLoader()
   private ink!: { cv: HTMLCanvasElement; tex: THREE.CanvasTexture; drawn: number }
   private maxAniso = 8
   private top = { left: 0, right: 0 }
@@ -40,7 +41,6 @@ export class Book {
 
   constructor(private renderer: THREE.WebGLRenderer) {
     this.maxAniso = Math.min(8, renderer.capabilities.getMaxAnisotropy())
-    this.loader.setOptions({ imageOrientation: 'flipY', premultiplyAlpha: 'none' })
     this.blank = canvas(700, 900, (c, w, h) => {
       c.fillStyle = C.paper; c.fillRect(0, 0, w, h); grain(c, w, h, 5)
       c.fillStyle = 'rgba(120,108,100,.34)'; for (let x = 18; x < w; x += 25) for (let y = 18; y < h; y += 25) { c.beginPath(); c.arc(x, y, 1.6, 0, 7); c.fill() }
@@ -50,7 +50,7 @@ export class Book {
   build(fmt: BookFormat, pages: string[], tabs: Tab[]) {
     this.group.traverse((o) => { if (o instanceof THREE.Mesh) o.geometry.dispose() })
     this.group.clear(); this.cover = new THREE.Group()
-    this.store.forEach((s) => s.tex.dispose()); this.store.clear()
+    this.store.forEach((s) => this.drop(s)); this.store.clear()
     this.fmt = fmt; this.pages = pages
     const { w, h } = fmt
     this.leaves = fmt.single ? pages.length - 1 : pages.length / 2 - 1
@@ -143,27 +143,36 @@ export class Book {
     g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(new Float32Array(n * 3), 3))
     g.setAttribute('uv', new THREE.BufferAttribute(uv, 2)); g.setAttribute('color', new THREE.BufferAttribute(col, 3)); g.setIndex(idx)
     void w; void h
-    this.bend(g, t, 0)
+    this.bend(g, t, [0, 0])
     return g
   }
 
-  /** Shape a sheet at turn amount t (0 lies right, 1 lies left). The free edge leads, the spine follows. */
-  private bend(g: THREE.BufferGeometry, t: number, y0: number, stack?: [number, number]) {
+  /**
+   * Shape a sheet at turn amount t (0 lies right, 1 lies left). It is held at one point of its free edge and rolls
+   * over a slanted crease half way between where that point was and where it is now, the way paper does.
+   * `at` is where it is held (0 top, 1 bottom), `drift` how far that point has moved up or down, in page heights.
+   */
+  private bend(g: THREE.BufferGeometry, t: number, floor: [number, number], at = 1, drift = 0) {
     const { w, h } = this.fmt, p = g.attributes.position as THREE.BufferAttribute, ds = w / SEG
-    const arc = Math.sin(Math.PI * t)
+    const cv = at * h; let pu = w * (1 - 2 * t), pv = cv + drift * h
+    // paper does not stretch: the held point keeps its distance from both ends of the spine
+    for (const end of [0, h]) { const far = Math.hypot(w, cv - end), now = Math.hypot(pu, pv - end); if (now > far) { pu *= far / now; pv = end + ((pv - end) * far) / now } }
+    let nu = w - pu, nv = cv - pv; const d = Math.hypot(nu, nv); if (d > 1e-5) { nu /= d; nv /= d } else { nu = 1; nv = 0 }
+    const r = Math.min(w * 0.135, h * 0.1) * Math.pow(Math.sin(Math.PI * clamp(d / (2 * w))), 0.75)
+    const reach = Math.min((d + Math.PI * r) / 2, w * nu + (cv - 0) * nv, w * nu + (cv - h) * nv) // the crease never crosses the binding
     for (let j = 0, k = 0; j <= ROWS; j++) {
-      const v = j / ROWS, lead = 0.5 + arc * 0.10 * (v - 0.35) // bottom corner is the one being lifted
-      let x = 0, y = 0
+      const v = (j / ROWS) * h
       for (let i = 0; i <= SEG; i++, k++) {
-        const s = i / SEG
-        const local = smooth(clamp(t * (1 + lead) - lead * (1 - Math.pow(s, 0.8))))
-        const phi = Math.PI * lerp(t, local, 0.86)
-        if (i) { x += Math.cos(phi) * ds; y += Math.sin(phi) * ds }
-        const at = (d: number) => -0.05 * Math.exp(-d / 0.13) + 0.034 * Math.exp(-Math.pow((d - 0.46) / 0.34, 2)) // how a resting page dips to the spine
-        let Y = y0 + Math.max(0, y) + at(s * w)
-        // a turning sheet lies on top of the stack below it and can never sink into it
-        if (stack) { const spine = Math.max(lerp(stack[0], stack[1], smooth((t - 0.62) / 0.3)), lerp(stack[0], stack[1], smooth((t - 0.34) / 0.26))); Y = Math.max(Y, lerp(spine, x > 0 ? stack[0] : stack[1], clamp(Math.abs(x) / ds)) + at(Math.abs(x)) + 0.007) }
-        p.setXYZ(k, x, Y, (v - 0.5) * h)
+        const u = i * ds, past = r > 1e-4 || d > 1e-5 ? reach + (u - w) * nu + (v - cv) * nv : -1
+        let x = u, z = v, up = 0
+        if (past > 0) {
+          const a = r > 1e-5 ? past / r : 9, move = a < Math.PI ? r * Math.sin(a) - past : Math.PI * r - 2 * past
+          x += move * nu; z += move * nv; up = a < Math.PI ? r * (1 - Math.cos(a)) : 2 * r
+        }
+        // how a resting page dips to the spine, and the two stacks it can lie on
+        const e = Math.abs(x), dip = -0.05 * Math.exp(-e / 0.13) + 0.034 * Math.exp(-Math.pow((e - 0.46) / 0.34, 2))
+        const base = lerp(lerp(floor[0], floor[1], smooth((t - 0.34) / 0.5)), x > 0 ? floor[0] : floor[1], clamp(e / ds))
+        p.setXYZ(k, x, base + dip * (1 - smooth(up / 0.12)) + up, z - h / 2)
       }
     }
     p.needsUpdate = true; g.computeVertexNormals()
@@ -174,46 +183,57 @@ export class Book {
   private rightPage(i: number) { return this.fmt.single ? this.pages[i] : this.pages[2 * i + 1] }
   private leftPage(i: number) { return this.fmt.single ? (i === 0 ? undefined : '') : this.pages[2 * i] }
 
-  private upload(s: { tex: THREE.Texture; ready: boolean; waiting: boolean }) { s.tex.needsUpdate = true; this.renderer.initTexture(s.tex); s.waiting = false; s.ready = true }
+  /** a page picture: fetched, then unpacked, then handed to the graphics card. Only the first may happen while a page turns */
+  private unpack(s: Leaf) {
+    const blob = s.blob; if (!blob) return; s.blob = undefined; this.unpacking++
+    createImageBitmap(blob, { imageOrientation: 'flipY', premultiplyAlpha: 'none' }).then((bmp) => { if (s.gone) bmp.close(); else { s.bmp = bmp; this.onChange() } }).catch(() => {}).finally(() => { this.unpacking-- })
+  }
+  private upload(s: Leaf) {
+    const bmp = s.bmp!; s.tex.image = bmp; s.tex.needsUpdate = true; this.renderer.initTexture(s.tex); s.ready = true
+    s.tex.image = { width: bmp.width, height: bmp.height }; bmp.close(); s.bmp = undefined // the card has its own copy now
+  }
+  private unpacking = 0
 
-  /** hand one waiting page to the graphics card; called only while nothing moves, so a turn is never interrupted */
-  settle() { for (const s of this.store.values()) if (s.waiting) { this.upload(s); return } }
+  /** one step of preparing coming pages; called only while nothing moves, so a turn is never interrupted */
+  settle() {
+    for (const s of this.store.values()) if (s.bmp) { this.upload(s); return }
+    if (!this.unpacking) for (const s of this.store.values()) if (s.blob) { this.unpack(s); return }
+  }
 
   private page(id?: string, need = true): THREE.Texture {
     if (!id) return this.blank
     let s = this.store.get(id)
     if (!s) {
       const t = new THREE.Texture(); t.colorSpace = THREE.SRGBColorSpace; t.flipY = false; t.anisotropy = this.maxAniso; t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter
-      s = { tex: t, ready: false, waiting: false }; this.store.set(id, s); const slot = s
-      this.loader.load(asset(`pages/${this.fmt.set}/${id}.webp`), (bmp) => {
-        if (this.store.get(id) !== slot) { bmp.close(); return }
-        t.image = bmp; slot.waiting = true; this.onChange()
-      }, undefined, () => { /* a missing page simply stays blank paper */ })
+      const slot: Leaf = (s = { tex: t, ready: false }); this.store.set(id, s)
+      fetch(asset(`pages/${this.fmt.set}/${id}.webp`)).then((r) => { if (!r.ok) throw r.status; return r.blob() }).then((b) => { if (!slot.gone) { slot.blob = b; this.onChange() } }).catch(() => { /* a missing page simply stays blank paper */ })
     }
-    if (need && s.waiting) this.upload(s)
+    if (need && !s.ready) { if (s.bmp) this.upload(s); else this.unpack(s) }
     return s.ready ? s.tex : this.blank
   }
   ready(i: number) { const a = this.rightPage(i), b = this.leftPage(i); return [a, b].every((id) => !id || this.store.get(id)?.ready) }
 
   private set(m: THREE.Mesh, t: THREE.Texture) { const mat = m.material as THREE.MeshLambertMaterial; if (mat.map !== t) { mat.map = t; if (mat.emissiveMap) mat.emissiveMap = t } }
 
+  private drop(s: Leaf) { s.gone = true; s.tex.dispose(); s.bmp?.close(); s.bmp = s.blob = undefined }
+
   /** keep a small window of pages in memory: enough to flip quickly, little enough for phones */
   private window(v: number) {
     const c = Math.round(v), keep = new Set<string>(this.fmt.single ? [] : [this.pages[0]]) // the inside cover stays
     const order = [0, 1, -1, 2, -2, 3]
     for (const o of order) { const i = c + o; if (i < 0 || i > this.leaves) continue; for (const id of [this.rightPage(i), this.leftPage(i)]) if (id) { keep.add(id); this.page(id, false) } }
-    for (const [id, s] of this.store) if (!keep.has(id)) { s.tex.dispose(); (s.tex.image as ImageBitmap | null)?.close?.(); this.store.delete(id) }
+    for (const [id, s] of this.store) if (!keep.has(id)) { this.drop(s); this.store.delete(id) }
   }
 
   /* ------------------------------------------------------------ pose */
 
-  update(open: number, page: number, write: number) {
+  update(open: number, page: number, write: number, hold = { at: 1, drift: 0 }) {
     const { w } = this.fmt, L = this.leaves
     const done = L ? page / L : 0, k = Math.floor(clamp(page, 0, L - 1e-6)), t = clamp(page - k)
     const o = smooth(open)
     const tR = Math.max(0.08, BLOCK * (1 - done * 0.8)), tL = Math.max(0.075, BLOCK * done * 0.92)
     this.blockR.scale.y = tR - 0.06; this.blockR.position.y = BOARD
-    this.blockL.scale.y = tL - 0.06; this.blockL.position.y = BOARD; this.blockL.visible = done > 0.002 && open > 0.98
+    this.blockL.scale.y = tL - 0.06; this.blockL.position.y = BOARD; this.blockL.visible = page > 0.999 && open > 0.98 // until the first leaf has landed the inside of the cover shows
     const yR = BOARD + tR + 0.004, yL = BOARD + (this.blockL.visible ? tL : 0) + 0.004
     this.top = { left: yL, right: yR }
 
@@ -239,8 +259,8 @@ export class Book {
       this.set(this.left, this.page(this.leftPage(turning ? k : Math.round(page)) || undefined))
       if (turning) {
         this.set(this.leafF, this.page(this.rightPage(k))); this.set(this.leafB, this.page(this.leftPage(k + 1) || undefined))
-        const glow = Math.sin(Math.PI * t); (this.leafB.material as THREE.MeshLambertMaterial).emissiveIntensity = 0.42 * glow
-        this.bend(this.leafGeo, t, lerp(yR, yL, t) + 0.006, [yR, yL])
+        const glow = Math.sin(Math.PI * t); (this.leafB.material as THREE.MeshLambertMaterial).emissiveIntensity = 0.1 * glow
+        this.bend(this.leafGeo, t, [yR + 0.007, (k ? yL : BOARD + tL * t + 0.004) + 0.007], hold.at, hold.drift)
         ;(this.leafB.geometry.attributes.position as THREE.BufferAttribute).needsUpdate = true
       }
     } else if (open === 0 && this.store.size === 0 && write > 0) this.window(0) // warm up while the pen writes
