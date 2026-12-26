@@ -1,0 +1,145 @@
+import { CHAPTERS, PAGES, pagesFor, type Page } from './content/pages'
+import { clamp, Journey, range, STAGE } from './journey'
+import type { Stage } from './stage/stage'
+import { dialogs } from './ui/dialogs'
+import { Hits } from './ui/hits'
+import { pager } from './ui/pager'
+import { reading } from './ui/reading'
+import { shell } from './ui/shell'
+import { measure, type Layout } from './view'
+
+const hasWebGL = () => 'WebGL2RenderingContext' in window // a blocked GPU is caught when the scene is created
+
+export async function start() {
+  history.scrollRestoration = 'manual'
+  const ui = shell(), root = document.documentElement, webgl = hasWebGL()
+  const read = reading(ui, webgl), boxes = dialogs(ui), hits = new Hits(ui, boxes.artwork)
+  ui.reading.addEventListener('click', (e) => { const z = (e.target as HTMLElement).closest<HTMLElement>('[data-zoom]'); if (z) boxes.artwork(z.dataset.zoom!, z.querySelector('img')?.alt ?? '') })
+  const j = new Journey(ui.track), motion = matchMedia('(prefers-reduced-motion: reduce)')
+  let stage: Stage | null = null, layout: Layout = measure(), list: Page[] = [], steps = 1
+
+  /* ---- where things are ---- */
+  const single = () => layout.view.fmt.single
+  const stepOf = (id: string) => { const i = list.findIndex((p) => p.id === id); return i < 0 ? -1 : single() ? i : i >> 1 }
+  const pagesAt = (s: number) => (single() ? [list[s]] : [list[2 * s], list[2 * s + 1]])
+  const isOpen = () => j.open > 0.5
+  const pages = pager(ui, (d) => turn(d))
+
+  function turn(d: number) {
+    if (!isOpen()) { if (d > 0) j.goTo(0); return }
+    j.goTo(j.currentPage + d)
+  }
+
+  /** every link in the interface and in the book comes through here */
+  function visit(id: string) {
+    if (id === 'read') { read.open(pagesAt(j.currentPage)?.at(-1) && isOpen() ? pagesAt(j.currentPage).at(-1)!.id : undefined); return }
+    if (read.on && webgl && id === 'contents') read.close()
+    if (read.on) { read.goto(id, id === 'top'); return }
+    if (id === 'top') { scrollTo({ top: 0, behavior: 'instant' }); return }
+    const s = stepOf(id); if (s >= 0) j.goTo(s)
+  }
+  document.addEventListener('click', (e) => {
+    const a = (e.target as HTMLElement).closest?.('a[href^="#"]') as HTMLAnchorElement | null; if (!a || e.metaKey || e.ctrlKey) return
+    e.preventDefault(); if (swiped) return
+    const id = a.getAttribute('href')!.slice(1); history.pushState(null, '', id === 'top' ? '#' : `#${id}`); visit(id)
+  })
+  addEventListener('popstate', () => { const id = location.hash.slice(1); if (read.on && id !== 'read') read.close(); visit(id || 'top') })
+
+  /* ---- size and composition ---- */
+  function relayout(first = false) {
+    const before = layout.view.fmt, was = first ? null : isOpen() ? pagesAt(j.currentPage).at(-1)!.id : null, u = j.u
+    layout = measure(); root.dataset.mode = layout.mode
+    if (read.on) read.resize()
+    const { fmt } = layout.view, changed = first || before.set !== fmt.set || before.single !== fmt.single
+    if (changed) { list = pagesFor(fmt.set).filter((p) => !fmt.single || !p.only); steps = single() ? list.length : list.length / 2; pages.layout(list) }
+    j.layout(layout.screen, steps, layout.step)
+    if (stage) {
+      if (changed) stage.setBook(fmt, list.map((p) => p.id), CHAPTERS.map((c) => ({ label: c.tab, color: c.color, ink: c.ink, page: list.findIndex((p) => p.id === c.page) })))
+      stage.resize(layout.view, dpr())
+    }
+    if (!first && !read.on) { if (was) j.goTo(stepOf(was)); else scrollTo({ top: u * layout.screen, behavior: 'instant' }) }
+  }
+  let quality = 1, sharp = false // the open book has its own setting, so turning a page never resizes the picture
+  let bookQuality = 1
+  const dpr = () => { const { w, h } = layout.view; return Math.max(1, Math.min(devicePixelRatio, 2, Math.sqrt(6.2e6 / (w * h))) * (sharp ? bookQuality : quality)) }
+  const sharpen = (on: boolean) => { if (on === sharp) return; const a = dpr(); sharp = on; if (stage && dpr() !== a) { stage.resize(layout.view, dpr()); stage.render(j, performance.now() / 1000, mouse) } }
+
+  /* ---- hands: swipe, tap, keys, pointer ---- */
+  let down: { x: number; y: number; t: number } | null = null, swiped = false
+  addEventListener('pointerdown', (e) => { down = e.isPrimary && !document.querySelector('dialog[open]') && !read.on ? { x: e.clientX, y: e.clientY, t: e.timeStamp } : null; swiped = false }, { passive: true })
+  addEventListener('pointerup', (e) => {
+    if (!down) return
+    const dx = e.clientX - down.x, dy = e.clientY - down.y; down = null
+    if (Math.abs(dx) > 44 && Math.abs(dx) > Math.abs(dy) * 1.6) { swiped = true; turn(dx < 0 ? 1 : -1); setTimeout(() => (swiped = false), 60) }
+  })
+  const fingers = (e: TouchEvent) => { j.held = e.touches.length > 0 }
+  for (const n of ['touchstart', 'touchend', 'touchcancel'] as const) addEventListener(n, fingers, { passive: true })
+  addEventListener('click', (e) => { if (swiped) { e.preventDefault(); e.stopPropagation() } }, true)
+  ui.canvas.addEventListener('click', (e) => {
+    if (!stage || swiped) return
+    const tab = j.open > 0.98 ? stage.pickTab(e.clientX, e.clientY) : null
+    if (tab !== null) { j.goTo(single() ? tab : tab >> 1); return }
+    if (!stage.pickBook(e.clientX, e.clientY)) return
+    if (!isOpen()) { if (j.cam > STAGE.arrive - 0.6) j.goTo(0); return } // tap the cover to open it
+    turn(e.clientX > layout.view.w / 2 ? 1 : -1) // tap the paper to turn it
+  })
+  addEventListener('keydown', (e) => {
+    if (read.on || e.altKey || e.metaKey || e.ctrlKey || document.querySelector('dialog[open]')) return
+    if (e.key === 'ArrowRight') turn(1); else if (e.key === 'ArrowLeft') turn(-1)
+  })
+  const mouse = { x: 0, y: 0, tx: 0, ty: 0 }
+  if (matchMedia('(pointer: fine)').matches) addEventListener('pointermove', (e) => {
+    mouse.tx = (e.clientX / innerWidth) * 2 - 1; mouse.ty = (e.clientY / innerHeight) * 2 - 1
+    if (stage && e.target === ui.canvas) ui.canvas.style.cursor = j.open > 0.98 ? (stage.pickTab(e.clientX, e.clientY) !== null || stage.pickBook(e.clientX, e.clientY) ? 'pointer' : '') : j.cam > STAGE.arrive - 0.6 && stage.pickBook(e.clientX, e.clientY) ? 'pointer' : ''
+  }, { passive: true })
+
+  /* ---- one loop; it only draws when something on the desk has changed ---- */
+  let last = 0, slow = 0, hashed = '', shownIntro = -1, shownHint = ''
+  function interfaceFor() {
+    const sky = j.reduced ? (j.cam < 0.5 ? 1 : 0) : 1 - range(j.cam, 0.12, 0.62)
+    if (sky !== shownIntro) { shownIntro = sky; ui.intro.style.opacity = String(sky); ui.intro.style.translate = `0 ${(1 - sky) * -40}px`; ui.intro.inert = sky < 0.5; ui.intro.style.visibility = sky ? '' : 'hidden' }
+    const open = j.open > 0.6
+    if (ui.pager.hidden === open) { ui.pager.hidden = !open; ui.book.hidden = !open }
+    const hint = j.open < 0.02 && j.write > 0.99 && j.cam > STAGE.approach - 0.1 ? 'cover' : ''
+    if (hint !== shownHint) { shownHint = hint; if (hint) ui.hint.textContent = matchMedia('(pointer: coarse)').matches ? 'scroll, or tap the cover to open it' : 'scroll, or click the cover to open it'; ui.hint.classList.toggle('on', !!hint) }
+    if (!open) { hits.hide(); if (hashed) { hashed = ''; history.replaceState(null, '', location.pathname + location.search) } return }
+    const s = j.currentPage, shown = pagesAt(s), still = Math.abs(j.page - s) < 0.002 && j.open > 0.995 && j.cam > STAGE.open - 0.01
+    pages.update(list, shown, s, steps)
+    if (still && stage) {
+      hits.show(layout.view.fmt.set, shown.map((page, i) => ({ page, rect: stage!.pageRect(!single() && i === 0 ? 'left' : 'right') })))
+      const id = shown.at(-1)!.id
+      if (hashed !== id) { hashed = id; history.replaceState(null, '', `#${id}`); boxes.mark(CHAPTERS.find((c) => c.id === shown.at(-1)!.chapter)?.page ?? '') }
+    } else hits.hide()
+  }
+  function frame(now: number) {
+    requestAnimationFrame(frame)
+    const gap = now - last, dt = clamp(gap / 1000, 0, 0.05); last = now
+    if (read.on || !stage) return
+    const moving = j.tick(dt, now), swayed = Math.abs(mouse.tx - mouse.x) > 0.002 && j.cam < STAGE.approach && !j.reduced
+    if (swayed) mouse.x += (mouse.tx - mouse.x) * Math.min(1, dt * 4)
+    if (!(moving || swayed || stage.ambient(j) || stage.penMoving || stage.dirty)) { stage.book.settle(); return }
+    sharpen(j.open > 0.97)
+    stage.render(j, now / 1000, mouse); interfaceFor()
+    // a device that cannot keep up gets fewer pixels, never a stutter
+    if (document.visibilityState === 'visible' && gap < 250) { slow = gap > 30 ? slow + 1 : Math.max(0, slow - 0.5); if (slow > 24 && j.cam < 3 && stage.clouds.ease()) slow = -30; else if (slow > 24 && dpr() > 1 && (sharp ? bookQuality > 0.75 : quality > 0.55)) { if (sharp) bookQuality -= 0.12; else quality -= 0.15; slow = -30; stage.resize(layout.view, dpr()) } }
+  }
+
+  /* ---- begin ---- */
+  j.reduced = motion.matches; motion.addEventListener('change', () => { j.reduced = motion.matches; if (stage) stage.dirty = true })
+  relayout(true)
+  let timer = 0, size = ''
+  const onSize = () => { const l = measure(), k = `${l.view.w}x${l.view.h}x${l.screen}`; if (k === size) return; size = k; clearTimeout(timer); timer = window.setTimeout(relayout, 90) }
+  onSize(); clearTimeout(timer); addEventListener('resize', onSize)
+  const want = location.hash.slice(1)
+  if (!webgl || want === 'read') { read.open(); root.classList.add('ready'); if (!webgl) { if (want) read.goto(want); return } }
+
+  const fonts = ['600 50px "Kufam Variable"', '400 24px Hand'].map((f) => document.fonts.load(f, 'Aa'))
+  const [{ Stage: S }] = await Promise.all([import('./stage/stage'), Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 2500))])])
+  try { stage = new S(ui.canvas, layout.view.w < 700) } catch (err) { console.warn('3D is unavailable, showing the reading view', err); read.open(want || undefined); root.classList.add('ready'); return }
+  ui.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); read.open(isOpen() ? pagesAt(j.currentPage).at(-1)!.id : undefined) })
+  relayout(true)
+  await stage.prepare()
+  if (want && !read.on && PAGES.some((p) => p.id === want)) { j.goTo(stepOf(want)); hashed = want }
+  requestAnimationFrame((t) => { last = t; frame(t); root.classList.add('ready') })
+  if (import.meta.env.DEV) Object.assign(window, { __z: { j, st: stage } })
+}

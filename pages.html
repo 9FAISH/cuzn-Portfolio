@@ -1,0 +1,9 @@
+<!doctype html><meta charset="utf-8"><title>Page proofs</title><style>body{margin:0;background:#777}#out{display:flex;flex-wrap:wrap;gap:10px;padding:10px}</style><div id="out"></div>
+<script type="module">
+import '/src/content/page.css'
+import { pagesFor, pageHTML } from '/src/content/pages.ts'
+const q = new URLSearchParams(location.search), set = q.get('set') || 'wide', only = q.get('only')?.split(',')
+out.innerHTML = pagesFor(set).filter(p => !only || only.includes(p.id)).map(p => pageHTML(p, set)).join('')
+await document.fonts.ready; await Promise.all([...document.images].map(i => i.decode().catch(() => console.error('missing', i.src))))
+window.__ready = pagesFor(set).map(p => ({ id: p.id, label: p.label, chapter: p.chapter }))
+</script>
