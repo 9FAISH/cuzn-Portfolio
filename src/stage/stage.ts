@@ -28,7 +28,7 @@ export class Stage {
   private shadowStamp = ''
   private env: THREE.Texture
 
-  constructor(canvas: HTMLCanvasElement, small: boolean) {
+  constructor(canvas: HTMLCanvasElement, small: boolean, skyPixels: number) {
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, powerPreference: 'high-performance' })
     const r = this.renderer
     r.toneMapping = THREE.NoToneMapping // artwork must keep its true colours
@@ -51,7 +51,7 @@ export class Stage {
     this.scene.add(this.lamp, this.lamp.target)
     this.gobo = this.makeGobo(); this.lamp.map = this.gobo.tex
 
-    this.clouds = new Clouds(small); this.book = new Book(r)
+    this.clouds = new Clouds(small, skyPixels); this.book = new Book(r)
     this.book.onChange = () => { this.dirty = true }
     this.ribbon = makeRibbon(); this.clouds.setThread(this.ribbon)
     this.scene.add(this.ribbon, this.clouds.group, this.desk.group, this.book.group, this.pen.group)
@@ -91,8 +91,19 @@ export class Stage {
     this.gobo.tex.needsUpdate = true
   }
 
-  /** compile materials without blocking the page */
-  async prepare() { await this.clouds.prepare(this.renderer); await this.renderer.compileAsync(this.scene, this.camera).catch(() => {}) }
+  private below() { return [this.desk.group, this.book.group, this.pen.group] }
+  /** the sky comes first; what lies under it waits, unseen, until it is ready */
+  async prepareSky(j: Journey) {
+    for (const g of this.below()) g.visible = false
+    await this.clouds.prepare(this.renderer)
+    const c = this.camera, k = this.sample(1); c.position.set(k.x, k.y, k.z); c.rotation.set((-k.pitch * Math.PI) / 180, 0, 0); c.updateMatrixWorld(); this.clouds.measure(this.renderer, c)
+    this.render(j, 0, { x: 0, y: 0 }); this.clouds.restart()
+  }
+  async prepareDesk() {
+    const show = (on: boolean) => { for (const g of this.below()) g.visible = on }
+    show(true); const done = this.renderer.compileAsync(this.scene, this.camera).catch(() => {}); show(false)
+    await done; show(true); this.dirty = true; this.shadowStamp = ''
+  }
 
   setBook(fmt: BookFormat, pages: string[], tabs: Tab[]) { this.book.build(fmt, pages, tabs); this.reflect() }
 

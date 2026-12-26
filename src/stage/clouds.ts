@@ -52,7 +52,7 @@ float field(vec3 p, float t, bool fine){
     float prof = smoothstep(0.,.14,h)*(1.-smoothstep(.35,1.,h)*.62)*mix(.80,1.04,smoothstep(.28,.62,swell));
     float over = 1.-smoothstep(16.,46.,length(p.xz - vec2(0.,6.)));        // above the desk the base is torn open: you fall out between the pieces
     prof *= mix(1., smoothstep(0.,.52,h)*.97, over);
-    float s = texture(uShape, q*vec3(1.,1.18,1.)/47.).r*.72 + texture(uShape, q.zyx/21.3 + .37).r*.28;
+    float s = texture(uShape, q*vec3(1.,1.18,1.)/47.).r*.72 + mix(texture(uShape, q.zyx/21.3 + .37).r, .5, smoothstep(60.,150.,t))*.28; // small heads melt together far away, or they would sparkle
     d = s - (1. - prof*.80) - uPart*over*.9;                             // and it thins away as you arrive
   } else {                                                             // the bank the desk floats in
     if(uMist < .01) return 0.;
@@ -67,13 +67,13 @@ float field(vec3 p, float t, bool fine){
   if(d <= 0.) return 0.;
   if(!fine) return clamp((d-.05)*6., 0., 1.);
   {
-    float lod = 1. - smoothstep(70., 200., t);                          // far heads need no crumbs
+    float lod = 1. - smoothstep(38., 105., t);                          // far heads need no crumbs
     vec3 q = p - wind*1.25 + vec3(0.,-uTime*.10,0.);
     float n1 = 1.-smoothstep(30.,95.,t), n2 = 1.-smoothstep(9.,38.,t);                 // finer billows the closer you are
     float k = texture(uDetail, q/11.3).r*.52 + mix(.5, texture(uDetail, q.yzx/4.7).r, n1)*.30 + mix(.5, texture(uDetail, q.zxy/1.9).r, n2)*.18; k = clamp((k-.30)*1.9, 0., 1.);
-    d -= (1.-k)*.40*mix(.45,1.,lod)*(1.-smoothstep(.10,.50,d));
+    d -= mix(.5, 1.-k, mix(.15,1.,lod))*.40*mix(.55,1.,lod)*(1.-smoothstep(.10,.50,d));
   }
-  return clamp(d*mix(11., 4., smoothstep(35.,170.,t)), 0., 1.);
+  return clamp(d*mix(11., 3.2, smoothstep(30.,130.,t)), 0., 1.);
 }
 float hg(float c, float g){ float k = 1.+g*g-2.*g*c; return (1.-g*g)/(k*sqrt(k)); }
 
@@ -126,15 +126,18 @@ void main(){
 const SETTLE = /* glsl */ `
 precision highp float; in vec2 uv0; layout(location=0) out vec4 oAll; layout(location=1) out vec4 oFront;
 uniform sampler2D uAll, uFront, uDepth, uOldAll, uOldFront; uniform mat4 uCam, uPrev; uniform vec2 uTan, uPx; uniform float uKeep;
-vec4 merge(sampler2D now, sampler2D old, vec2 at, float keep){
+vec4 merge(sampler2D now, sampler2D old, vec2 at, float keep, float far){
   vec4 c = texture(now, uv0), m = c, m2 = c*c;
-  for(int x=-1;x<2;x++) for(int y=-1;y<2;y++) if(x!=0||y!=0){ vec4 s = texture(now, uv0+vec2(x,y)*uPx); m += s; m2 += s*s; }
+  float r = 1. + far*.9; for(int x=-1;x<2;x++) for(int y=-1;y<2;y++) if(x!=0||y!=0){ vec4 s = texture(now, uv0+vec2(x,y)*uPx*r); m += s; m2 += s*s; }
   m /= 9.; vec4 sd = sqrt(max(m2/9.-m*m, 0.)); vec4 h = clamp(texture(old, at), m-sd*2.1-.006, m+sd*2.1+.006);
-  return mix(mix(c,m,SOFT), h, keep); }
+  return mix(mix(c,m,mix(SOFT,1.,far)), h, keep); }
 void main(){
   vec3 w = (uCam*vec4(normalize(vec3((uv0*2.-1.)*uTan,-1.))*texture(uDepth,uv0).r,1.)).xyz; vec4 q = uPrev*vec4(w,1.); vec2 at = q.xy/q.w*.5+.5;
   float keep = q.w > 0. && all(greaterThan(at,vec2(0.))) && all(lessThan(at,vec2(1.))) ? uKeep : 0.;
-  oAll = merge(uAll,uOldAll,at,keep); oFront = merge(uFront,uOldFront,at,keep); }`
+  float far = smoothstep(45.,110.,texture(uDepth,uv0).r);
+  oAll = merge(uAll,uOldAll,at,keep,far); oFront = merge(uFront,uOldFront,at,keep,far); }`
+
+const COPY = 'precision highp float; in vec2 uv0; layout(location=0) out vec4 a; layout(location=1) out vec4 b; uniform sampler2D uA, uB; void main(){ a = texture(uA,uv0); b = texture(uB,uv0); }'
 
 const COMPOSE = /* glsl */ `
 precision highp float; in vec2 uv0; out vec4 o; uniform sampler2D uAll, uFront, uThread; uniform float uFade; uniform vec2 uPx;
@@ -162,14 +165,17 @@ export class Clouds {
   private threadScene = new THREE.Scene()
   private passScene = new THREE.Scene(); private passCam = new THREE.Camera(); private quad: THREE.Mesh
   private marched = target(3); private kept = [target(2), target(2)]; private flip = 0
-  private march: THREE.ShaderMaterial; private settle: THREE.ShaderMaterial; private compose: THREE.ShaderMaterial; private sheet: THREE.Mesh
+  private march: THREE.ShaderMaterial; private settle: THREE.ShaderMaterial; private copy: THREE.ShaderMaterial; private compose: THREE.ShaderMaterial; private sheet: THREE.Mesh
   private shape?: THREE.WebGL3DRenderTarget; private detail?: THREE.WebGL3DRenderTarget
   private prev = new THREE.Matrix4(); private frame = 0; private age = 0
   private budget: number; private res = new THREE.Vector2()
 
-  constructor(private small: boolean) {
+  /** the clock starts when the sky is first seen, so it opens exactly like the still picture shown while it loads */
+  private born = -1
+
+  constructor(private small: boolean, pixels: number) {
     const col = (h: string) => new THREE.Color(h), u = (v: unknown) => ({ value: v })
-    this.budget = small ? 190_000 : 520_000
+    this.budget = pixels
     this.sky = new THREE.Mesh(new THREE.SphereGeometry(300, 32, 20), new THREE.ShaderMaterial({
       side: THREE.BackSide, depthWrite: false, fog: false,
       uniforms: { uTop: u(col('#6FAFD4')), uMid: u(col(C.sky)), uLow: u(col('#F8E2E3')), uSun: u(col('#FFF3E6')) },
@@ -180,6 +186,7 @@ export class Clouds {
     const cam = u(new THREE.Matrix4()), tan = u(new THREE.Vector2()), px = u(new THREE.Vector2())
     this.march = pass(MARCH, { uShape: u(null), uDetail: u(null), uThread: u(this.thread.texture), uCam: cam, uTan: tan, uJit: u(new THREE.Vector2()), uPx: px, uTime: u(0), uSeed: u(0), uMist: u(1), uPart: u(0) }, { STEPS: small ? 60 : 96, LIGHT: small ? 4 : 5 })
     this.settle = pass(SETTLE, { uAll: u(this.marched.textures[0]), uFront: u(this.marched.textures[1]), uDepth: u(this.marched.textures[2]), uOldAll: u(null), uOldFront: u(null), uCam: cam, uPrev: u(this.prev), uTan: tan, uPx: px, uKeep: u(0) }, { SOFT: small ? '.5' : '.32' })
+    this.copy = pass(COPY, { uA: u(null), uB: u(null) })
     this.compose = pass(COMPOSE, { uAll: u(null), uFront: u(null), uThread: u(this.thread.texture), uFade: u(1), uPx: px })
     Object.assign(this.compose, { transparent: true, blending: THREE.CustomBlending, blendSrc: THREE.OneFactor, blendDst: THREE.OneMinusSrcAlphaFactor, blendEquation: THREE.AddEquation })
     const g = new THREE.BufferGeometry(); g.setAttribute('position', new THREE.Float32BufferAttribute([-1, -1, 0, 3, -1, 0, -1, 3, 0], 3))
@@ -208,13 +215,43 @@ export class Clouds {
   }
 
   /** shaders compile in the background before the page is shown */
-  async prepare(r: THREE.WebGLRenderer) { for (const m of [this.march, this.settle]) { this.quad.material = m; await r.compileAsync(this.passScene, this.passCam).catch(() => {}) } }
+  async prepare(r: THREE.WebGLRenderer) {
+    for (const m of [this.march, this.settle, this.copy]) { this.quad.material = m; await r.compileAsync(this.passScene, this.passCam).catch(() => {}) }
+    if (!this.shape) this.makeNoise(r)
+  }
+
+  /**
+   * Time the real thing once, before anyone sees it, and settle on a picture size this graphics chip can
+   * draw comfortably. Better than starting too big and shrinking in front of the visitor.
+   */
+  measure(r: THREE.WebGLRenderer, cam: THREE.PerspectiveCamera) {
+    const gl = r.getContext() as WebGL2RenderingContext, px = new Float32Array(4)
+    const cost = () => { this.before(r, cam, false); r.setRenderTarget(this.marched); gl.readBuffer(gl.COLOR_ATTACHMENT0); gl.readPixels(0, 0, 1, 1, gl.RGBA, gl.FLOAT, px); r.setRenderTarget(null) } // reading one pixel back waits for the chip to finish
+    this.frame = 1; cost()
+    const t = performance.now(); cost(); cost(); cost(); const ms = (performance.now() - t) / 3
+    if (ms > 11) this.budget = Math.max(60_000, (this.budget * 11) / ms)
+    this.frame = 0; this.age = 0
+    return ms
+  }
 
   /** a slower device draws a softer sky, never a stuttering one; false once there is nothing left to give */
-  ease() { if (this.budget < 45_000) return false; this.budget *= 0.62; return true }
+  ease() { if (this.budget < 60_000) return false; this.budget *= 0.7; return true }
+  unease() { this.budget /= 0.7 }
+  restart() { this.born = -1 }
+  get size() { return [this.marched.width, this.marched.height] }
+
+  /** change the picture size and carry what has been gathered so far across, so nothing flickers */
+  private refit(r: THREE.WebGLRenderer, w: number, h: number) {
+    const old = this.kept[this.flip], same = Math.abs(old.width / old.height - w / h) < 0.02
+    this.marched.setSize(w, h)
+    if (!same || !this.age) { this.kept.forEach((t) => t.setSize(w, h)); this.age = 0; return }
+    const next = [target(2), target(2)]; next.forEach((t) => t.setSize(w, h))
+    this.copy.uniforms.uA.value = old.textures[0]; this.copy.uniforms.uB.value = old.textures[1]; this.draw(r, this.copy, next[this.flip])
+    this.kept.forEach((t) => t.dispose()); this.kept = next
+  }
 
   update(time: number, cam: THREE.Vector3, mist: number, part: number) {
-    this.march.uniforms.uPart.value = part
+    this.march.uniforms.uPart.value = part; if (this.born < 0) this.born = time; time = Math.max(0, time - this.born)
     this.sky.position.copy(cam); this.march.uniforms.uTime.value = time; this.march.uniforms.uMist.value = mist
     this.sheet.visible = part < 1 || mist > 0.01; this.compose.uniforms.uFade.value = part < 1 ? 1 : Math.min(1, mist * 4) // once the desk fills the view there is no sky to pay for
   }
@@ -225,7 +262,7 @@ export class Clouds {
     if (!this.shape) this.makeNoise(r)
     r.getDrawingBufferSize(this.res); const { x: W, y: H } = this.res, k = Math.min(1, Math.sqrt(this.budget / (W * H))), w = Math.max(2, Math.round(W * k)), h = Math.max(2, Math.round(H * k))
     if (this.thread.width !== W || this.thread.height !== H) this.thread.setSize(W, H)
-    if (this.marched.width !== w || this.marched.height !== h) { this.marched.setSize(w, h); this.kept.forEach((t) => t.setSize(w, h)); this.age = 0 }
+    if (this.marched.width !== w || this.marched.height !== h) this.refit(r, w, h)
     r.setRenderTarget(this.thread); r.render(this.threadScene, cam)
     const m = this.march.uniforms, s = this.settle.uniforms, t = Math.tan((cam.fov * Math.PI) / 360)
     m.uCam.value.copy(cam.matrixWorld); m.uTan.value.set(t * cam.aspect, t); m.uPx.value.set(1 / w, 1 / h)

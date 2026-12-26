@@ -27,17 +27,52 @@ export class Journey {
 
   layout(screen: number, steps: number, step: PageStep) {
     this.screen = screen; this.steps = steps; this.step = step
-    this.track.style.height = `${Math.round((STAGE.open + (steps - 1) * step.unit + step.unit * 0.6 + 1) * screen)}px`
+    this.limit = Math.min(this.limit, this.endOf(steps - 1)); this.stretch(Math.max(this.limit, this.reach()))
+  }
+
+  /**
+   * The page is only ever as long as the visitor may travel for now, so a hard flick ends at the next
+   * landing instead of racing through the book: first the sky, then the cover, then a few pages at a time.
+   */
+  private limit = 0
+  private stretch(to: number) { this.limit = to; for (const h of ['vh', 'lvh']) this.track.style.height = `calc(100${h} + ${Math.round(to * this.screen)}px)` }
+  /** 0 nothing is drawn yet, 1 the sky is ready, 2 the desk is ready too */
+  ready: 0 | 1 | 2 = 0
+  begin(to: 1 | 2) { this.ready = to; this.extend(true) }
+  private endOf(i: number) { const { unit, turn, glide } = this.step; return STAGE.open + i * unit + (i >= this.steps - 1 ? unit * 0.6 : (unit - turn) * (glide ? 0.95 : 0.5)) }
+  private reach() {
+    if (this.ready < 2) return this.ready ? 1.3 : 0
+    return this.open < 0.95 ? STAGE.open + 0.02 : this.endOf(Math.min(Math.round(this.page) + 3, this.steps - 1))
+  }
+  private extend(idle: boolean) {
+    const to = this.reach(), over = window.scrollY - this.limit * this.screen > 1
+    if (Math.abs(to - this.limit) < 1e-3) return
+    if (to < this.limit) { if (idle && !this.held && this.u < to - 0.5) this.stretch(to); return }
+    // while a flick is still gliding the end stays where it was: one flick, a few pages at most
+    if (this.open >= 0.95 && this.limit > STAGE.open + 0.1 && this.page !== this.goal && (!idle || this.held)) return
+    if (over) { // a sliding address bar leaves a little slack at the end; take it up before going on
+      if (!idle || this.held) return
+      window.scrollTo({ top: Math.floor(this.limit * this.screen), behavior: 'instant' })
+    }
+    this.stretch(to)
   }
 
   /** scroll offset (px) at which page `i` lies open and still */
   offsetOf(i: number) { return Math.round((STAGE.open + i * this.step.unit + 0.02) * this.screen) }
 
   readScroll(now: number) {
-    const u = window.scrollY / this.screen
-    if (Math.abs(u - this.u) > 1e-4) { this.lastScroll = now; this.dir = u > this.u ? 1 : -1 }
+    const u = clamp(window.scrollY / this.screen, 0, this.limit), d = u - this.u
+    if (Math.abs(d) > 1e-4) this.lastScroll = now
     this.u = u
+    // a trembling finger or a settling flick is not a change of mind: turning back takes a clear move
+    if ((u - this.furthest) * this.dir > 0) this.furthest = u
+    else if (Math.abs(u - this.furthest) > 0.014) { this.dir = -this.dir; this.furthest = u }
   }
+  private furthest = 0
+  private lineUp(to: number) { window.scrollTo({ top: Math.round(to * this.screen), behavior: 'instant' }); this.u = this.furthest = clamp(window.scrollY / this.screen, 0, this.limit) }
+  /** the finger has just left the glass; a flick may still be on its way */
+  release(now: number) { this.held = false; this.lastScroll = now }
+  get resting() { return !this.held && performance.now() - this.lastScroll > 160 }
 
   /** which way the visitor last moved: 1 onward, -1 back */
   private dir = 1
@@ -81,7 +116,7 @@ export class Journey {
       if (f < 0 || f > rest) to = STAGE.open + this.goal * this.step.unit + (this.step.glide ? (f < 0 ? 0.02 : rest * 0.95) : rest * 0.5)
     }
     if (to < 0) return
-    window.scrollTo({ top: Math.round(to * this.screen), behavior: 'instant' }); this.u = window.scrollY / this.screen
+    this.lineUp(to)
   }
   private panTarget = 0
 
@@ -92,7 +127,8 @@ export class Journey {
     i = clamp(i, 0, this.steps - 1)
     if (Math.abs(i - this.page) > 1.5 || this.open < 0.9) this.jumpTo = i
     this.goal = i
-    window.scrollTo({ top: this.offsetOf(i), behavior: 'instant' })
+    this.stretch(Math.max(this.limit, this.endOf(Math.min(i + 3, this.steps - 1))))
+    this.lineUp(this.offsetOf(i) / this.screen)
   }
 
   /** with reduced motion the camera never travels: it cuts between four still views */
@@ -113,8 +149,8 @@ export class Journey {
     }
     const idle = now - this.lastScroll > 140, cover = this.coverTarget(idle)
     const uT = this.reduced ? this.station() : cover
-    // a long fling travels quickly, a gentle scroll stays gentle
-    this.cam = chase(this.cam, uT, 0.16, Math.max(1.5, Math.abs(uT - this.cam) * 2.2))
+    // a long flick travels quickly but never hurtles, a gentle scroll stays gentle
+    this.cam = chase(this.cam, uT, 0.16, clamp(Math.abs(uT - this.cam) * 1.7, 1.4, 2.8))
 
     // the title writes itself at a hand's pace; scrolling well past hurries it along
     if (this.cam < 1.6) this.write = 0
@@ -145,7 +181,7 @@ export class Journey {
       if (this.reduced) { this.page = Math.round(pT); this.speed = 0 } else if (Math.abs(this.page - pT) < 0.0008 && Math.abs(this.speed) < 0.02) { this.page = pT; this.speed = 0 }
     }
     this.pan = chase(this.pan, this.panTarget, 0.14, 4)
-    this.realign(now)
+    this.realign(now); this.extend(idle)
     const after = [this.cam, this.write, this.open, this.page, this.pan]
     return after.some((v, i) => Math.abs(v - before[i]) > 1e-5) || now - this.lastScroll < 520
   }

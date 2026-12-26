@@ -25,9 +25,12 @@ npm run pages                                # or: npm run pages -- --only conta
 
 `http://localhost:5173/pages.html?set=wide` (or `tall`) shows all pages flat.
 
+The clouds seen while the 3D loads are a still of the same sky. After changing the clouds or the opening view, draw it again with `scripts/render_sky.py`.
+
 ## Where things are
 
-- `src/journey.ts` turns scroll into the story's stages
+- `src/journey.ts` turns scroll into the story's stages, and limits how far one flick can go
+- `src/pace.ts` lowers the picture quality only on devices that gain from it
 - `src/view.ts` picks the composition for each screen
 - `src/stage/` sky, desk, book, pen, ribbon
 - `src/content/` pages, title strokes, logo

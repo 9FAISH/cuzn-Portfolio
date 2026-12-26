@@ -3,6 +3,7 @@ import { fetchDesk } from './desk-files'
 import { clamp, Journey, range, STAGE } from './journey'
 import type { Stage } from './stage/stage'
 import { dialogs } from './ui/dialogs'
+import { Pace } from './pace'
 import { Hits } from './ui/hits'
 import { pager } from './ui/pager'
 import { reading } from './ui/reading'
@@ -47,8 +48,10 @@ export async function start() {
   addEventListener('popstate', () => { const id = location.hash.slice(1); if (read.on && id !== 'read') read.close(); visit(id || 'top') })
 
   /* ---- size and composition ---- */
+  let wait = 0
   function relayout(first = false) {
-    const before = layout.view.fmt, was = first ? null : isOpen() ? pagesAt(j.currentPage).at(-1)!.id : null, u = j.u
+    if (!first && !j.resting) { clearTimeout(wait); wait = window.setTimeout(relayout, 120); return } // never move the page under a moving finger
+    const screen = layout.screen, before = layout.view.fmt, was = first ? null : isOpen() ? pagesAt(j.currentPage).at(-1)!.id : null, u = j.u
     layout = measure(); root.dataset.mode = layout.mode
     if (read.on) read.resize()
     const { fmt } = layout.view, changed = first || before.set !== fmt.set || before.single !== fmt.single
@@ -58,12 +61,12 @@ export async function start() {
       if (changed) stage.setBook(fmt, list.map((p) => p.id), CHAPTERS.map((c) => ({ label: c.tab, color: c.color, ink: c.ink, page: list.findIndex((p) => p.id === c.page) })))
       stage.resize(layout.view, dpr())
     }
-    if (!first && !read.on) { if (was) j.goTo(stepOf(was)); else scrollTo({ top: u * layout.screen, behavior: 'instant' }) }
+    if (!first && !read.on && (changed || screen !== layout.screen)) { if (was) j.goTo(stepOf(was)); else scrollTo({ top: u * layout.screen, behavior: 'instant' }) }
   }
-  let quality = 1, sharp = false // the open book has its own setting, so turning a page never resizes the picture
+  let sharp = false // the open book has its own setting, so turning a page never resizes the picture
   let bookQuality = 1
-  const dpr = () => { const { w, h } = layout.view; return Math.max(1, Math.min(devicePixelRatio, 2, Math.sqrt(6.2e6 / (w * h))) * (sharp ? bookQuality : quality)) }
-  const sharpen = (on: boolean) => { if (on === sharp) return; const a = dpr(); sharp = on; if (stage && dpr() !== a) { stage.resize(layout.view, dpr()); stage.render(j, performance.now() / 1000, mouse) } }
+  const dpr = () => { const { w, h } = layout.view; return Math.max(1, Math.min(devicePixelRatio, 2, Math.sqrt(6.2e6 / (w * h))) * (sharp ? bookQuality : 1)) }
+  const sharpen = (on: boolean) => { if (on === sharp) return; const a = dpr(); sharp = on; if (stage && dpr() !== a) redraw() }
 
   /* ---- hands: swipe, tap, keys, pointer ---- */
   let down: { x: number; y: number; t: number } | null = null, swiped = false
@@ -73,7 +76,7 @@ export async function start() {
     const dx = e.clientX - down.x, dy = e.clientY - down.y; down = null
     if (Math.abs(dx) > 44 && Math.abs(dx) > Math.abs(dy) * 1.6) { swiped = true; turn(dx < 0 ? 1 : -1); setTimeout(() => (swiped = false), 60) }
   })
-  const fingers = (e: TouchEvent) => { j.held = e.touches.length > 0 }
+  const fingers = (e: TouchEvent) => { if (e.touches.length) j.held = true; else j.release(performance.now()) }
   for (const n of ['touchstart', 'touchend', 'touchcancel'] as const) addEventListener(n, fingers, { passive: true })
   addEventListener('click', (e) => { if (swiped) { e.preventDefault(); e.stopPropagation() } }, true)
   ui.canvas.addEventListener('click', (e) => {
@@ -95,7 +98,10 @@ export async function start() {
   }, { passive: true })
 
   /* ---- one loop; it only draws when something on the desk has changed ---- */
-  let last = 0, slow = 0, hashed = '', shownIntro = -1, shownHint = ''
+  const skyPace = new Pace(() => stage!.clouds.ease(), () => stage!.clouds.unease())
+  const bookPace = new Pace(() => { if (dpr() <= 1 || bookQuality < 0.6) return false; bookQuality -= 0.15; redraw(); return true }, () => { bookQuality += 0.15; redraw() })
+  const redraw = () => { stage!.resize(layout.view, dpr()); stage!.render(j, performance.now() / 1000, mouse) } // resizing empties the canvas: fill it again at once
+  let lost = false, last = 0, hashed = '', shownIntro = -1, shownHint = ''
   function interfaceFor() {
     const sky = j.reduced ? (j.cam < 0.5 ? 1 : 0) : 1 - range(j.cam, 0.12, 0.62)
     if (sky !== shownIntro) { shownIntro = sky; ui.intro.style.opacity = String(sky); ui.intro.style.translate = `0 ${(1 - sky) * -40}px`; ui.intro.inert = sky < 0.5; ui.intro.style.visibility = sky ? '' : 'hidden' }
@@ -115,14 +121,14 @@ export async function start() {
   function frame(now: number) {
     requestAnimationFrame(frame)
     const gap = now - last, dt = clamp(gap / 1000, 0, 0.05); last = now
-    if (read.on || !stage) return
+    if (read.on || !stage || lost) return
     const moving = j.tick(dt, now), swayed = Math.abs(mouse.tx - mouse.x) > 0.002 && j.cam < STAGE.approach && !j.reduced
     if (swayed) mouse.x += (mouse.tx - mouse.x) * Math.min(1, dt * 4)
     if (!(moving || swayed || stage.ambient(j) || stage.penMoving || stage.dirty)) { stage.book.settle(); return }
     sharpen(j.open > 0.97)
     stage.render(j, now / 1000, mouse); interfaceFor()
     // a device that cannot keep up gets fewer pixels, never a stutter
-    if (document.visibilityState === 'visible' && gap < 250) { slow = gap > 30 ? slow + 1 : Math.max(0, slow - 0.5); if (slow > 24 && j.cam < 3 && stage.clouds.ease()) slow = -30; else if (slow > 24 && dpr() > 1 && (sharp ? bookQuality > 0.75 : quality > 0.55)) { if (sharp) bookQuality -= 0.12; else quality -= 0.15; slow = -30; stage.resize(layout.view, dpr()) } }
+    if (j.ready === 2 && j.cam < 2.4) { skyPace.frame(gap); bookPace.pause() } else if (sharp && moving) { bookPace.frame(gap); skyPace.pause() } else { skyPace.pause(); bookPace.pause() }
   }
 
   /* ---- begin ---- */
@@ -134,13 +140,29 @@ export async function start() {
   const want = location.hash.slice(1)
   if (!webgl || want === 'read') { read.open(); root.classList.add('ready'); if (!webgl) { if (want) read.goto(want); return } }
 
+  // let the still sky and the name reach the screen before the heavy work begins
+  await new Promise<void>((go) => { const t = setTimeout(go, 400); requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(t); setTimeout(go, 0) })) })
   const fonts = ['600 50px "Kufam Variable"', '400 24px Hand'].map((f) => document.fonts.load(f, 'Aa'))
   const [{ Stage: S }] = await Promise.all([import('./stage/stage').then((m) => { fetchDesk(); return m }), Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 2500))])])
-  try { stage = new S(ui.canvas, layout.view.w < 700) } catch (err) { console.warn('3D is unavailable, showing the reading view', err); read.open(want || undefined); root.classList.add('ready'); return }
-  ui.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); read.open(isOpen() ? pagesAt(j.currentPage).at(-1)!.id : undefined) })
-  relayout(true)
-  await stage.prepare()
+  const phone = Math.min(screen.width, screen.height, layout.view.w) < 600, small = phone || matchMedia('(pointer: coarse)').matches
+  const build = () => { stage = new S(ui.canvas, small, phone ? 130_000 : small ? 240_000 : 520_000); relayout(true) }
+  try { build() } catch (err) { console.warn('3D is unavailable, showing the reading view', err); read.open(want || undefined); root.classList.add('ready'); return }
+  // phones may take the graphics memory back, usually while the page is in the background: draw everything again
+  let losses = 0, giveUp = 0
+  ui.canvas.addEventListener('webglcontextlost', (e) => {
+    e.preventDefault(); lost = true; clearTimeout(giveUp)
+    const plain = () => { read.open(isOpen() ? pagesAt(j.currentPage).at(-1)!.id : undefined) }
+    if (++losses > 3) plain(); else giveUp = window.setTimeout(() => { if (document.visibilityState === 'visible') plain() }, 6000)
+  })
+  ui.canvas.addEventListener('webglcontextrestored', async () => {
+    clearTimeout(giveUp); stage!.renderer.dispose()
+    try { build(); await stage!.prepareSky(j); await stage!.prepareDesk(); lost = false } catch { read.open() }
+  })
+  await stage!.prepareSky(j)
   if (want && !read.on && PAGES.some((p) => p.id === want)) { j.goTo(stepOf(want)); hashed = want }
-  requestAnimationFrame((t) => { last = t; frame(t); root.classList.add('ready') })
+  const direct = j.open > 0 || !!hashed
+  if (direct) await stage!.prepareDesk()
+  j.begin(direct ? 2 : 1); requestAnimationFrame((t) => { last = t; frame(t); root.classList.add('ready') })
+  if (!direct) { await new Promise((r) => setTimeout(r, 60)); await stage!.prepareDesk(); j.begin(2) }
   if (import.meta.env.DEV) Object.assign(window, { __z: { j, st: stage } })
 }

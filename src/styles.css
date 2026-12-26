@@ -9,7 +9,7 @@ button,a{color:inherit;font:inherit;-webkit-tap-highlight-color:transparent}
 .sr{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
 .skip{position:fixed;z-index:9;left:12px;top:-80px;padding:12px 18px;background:var(--lime);font-weight:600}.skip:focus{top:12px}
 
-#stage{position:fixed;inset:0;width:100%;height:100lvh;display:block;opacity:0;transition:opacity .9s;touch-action:pan-y}
+#stage{position:fixed;inset:0;width:100%;height:100%;height:100lvh;display:block;opacity:0;transition:opacity .7s;touch-action:pan-y}
 .ready #stage{opacity:1}
 
 /* sky */
@@ -21,6 +21,7 @@ button,a{color:inherit;font:inherit;-webkit-tap-highlight-color:transparent}
 .intro .cue{position:absolute;bottom:calc(22px + var(--safe-b));margin:0;font:400 26px/1 Hand,cursive;display:flex;flex-direction:column;align-items:center;gap:8px}
 svg path{vector-effect:none}
 .cue svg,.pager svg,.close svg{width:28px;height:28px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+.intro .cue{transition:opacity .5s}html:not(.ready) .cue{opacity:0} /* the invitation appears when scrolling will answer */
 .cue svg{animation:nudge 2.4s ease-in-out infinite}@keyframes nudge{50%{translate:0 7px}}
 .btn{display:inline-flex;align-items:center;min-height:48px;padding:0 22px;background:var(--lime);text-decoration:none;font:600 15px/1 "Kufam Variable",sans-serif;box-shadow:0 1px 2px rgba(51,37,31,.25),2px 6px 12px -4px rgba(51,37,31,.3);rotate:-1deg;transition:rotate .25s var(--ease),translate .25s var(--ease)}
 .btn:hover{rotate:0deg;translate:0 -2px}.btn:active{translate:0 1px}
@@ -81,7 +82,7 @@ dialog.zoom[open]{animation:rise .28s var(--ease)}@keyframes rise{from{opacity:0
 .zoom figcaption{max-width:36em;text-align:center}
 
 /* reading view */
-.is-reading #stage,.is-reading .intro,.is-reading .pager,.is-reading #book,.is-reading .hint,.is-reading #track{display:none!important}
+.is-reading #sky,.is-reading #stage,.is-reading .intro,.is-reading .pager,.is-reading #book,.is-reading .hint,.is-reading #track{display:none!important}
 .is-reading .mark{position:absolute}
 #reading{display:grid;justify-content:center;justify-items:center;gap:12px;padding:0 8px 40px;position:relative;z-index:1}
 #reading header{padding:84px 16px 32px;text-align:center;grid-column:1/-1}

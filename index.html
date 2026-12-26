@@ -9,9 +9,15 @@
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
 <link rel="preload" href="/fonts/kufam-latin.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/hand.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/tex/sky-wide.webp" as="image" media="(min-aspect-ratio: 3001/4000)" fetchpriority="high">
+<link rel="preload" href="/tex/sky-tall.webp" as="image" media="(max-aspect-ratio: 3/4)" fetchpriority="high">
+<style>/* the sky as it will first be drawn, so there are clouds from the first moment */
+#sky{position:fixed;inset:0;height:100%;height:100lvh;pointer-events:none;background:url(/tex/sky-wide.webp) center/auto 100% no-repeat}
+@media (max-aspect-ratio:3/4){#sky{background-image:url(/tex/sky-tall.webp)}}</style>
 <noscript><style>body::before{content:"Zainab Alsalatna. Branding, packaging, stickers, type design and 3D from Bahrain. This sketchbook needs JavaScript.";display:block;padding:20vh 10vw;font:24px sans-serif}</style></noscript>
 </head>
 <body>
+<div id="sky"></div>
 <div id="app"></div>
 <script type="module" src="/src/main.ts"></script>
 </body>
