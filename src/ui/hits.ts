@@ -36,7 +36,7 @@ export class Hits {
   hide() { this.ui.hits.classList.remove('on') }
 
   private nameOf(page: Page, href: string) {
-    const d = document.createElement('div'); d.innerHTML = page.html
+    const d = new DOMParser().parseFromString(page.html, 'text/html').body // inert: a live element would start fetching its pictures
     const a = [...d.querySelectorAll('a')].find((x) => x.getAttribute('href') === href)
     a?.querySelectorAll('[aria-hidden]').forEach((x) => x.remove())
     return [...(a?.children.length ? a.children : [a!])].map((x) => x?.textContent?.trim()).join(', ') || href
