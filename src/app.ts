@@ -134,9 +134,8 @@ export async function start() {
   const want = location.hash.slice(1)
   if (!webgl || want === 'read') { read.open(); root.classList.add('ready'); if (!webgl) { if (want) read.goto(want); return } }
 
-  fetchDesk()
   const fonts = ['600 50px "Kufam Variable"', '400 24px Hand'].map((f) => document.fonts.load(f, 'Aa'))
-  const [{ Stage: S }] = await Promise.all([import('./stage/stage'), Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 2500))])])
+  const [{ Stage: S }] = await Promise.all([import('./stage/stage').then((m) => { fetchDesk(); return m }), Promise.race([Promise.all(fonts), new Promise((r) => setTimeout(r, 2500))])])
   try { stage = new S(ui.canvas, layout.view.w < 700) } catch (err) { console.warn('3D is unavailable, showing the reading view', err); read.open(want || undefined); root.classList.add('ready'); return }
   ui.canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); read.open(isOpen() ? pagesAt(j.currentPage).at(-1)!.id : undefined) })
   relayout(true)

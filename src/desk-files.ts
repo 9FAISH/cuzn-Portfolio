@@ -1,5 +1,5 @@
-/** Pictures lying on the desk. They are fetched while the sky is still being prepared, so the desk is
-    complete when the clouds open. Keep in step with the files that src/stage loads. */
+/** Pictures lying on the desk. They are fetched as soon as the 3D script is in, while the sky is being
+    prepared; any earlier and they hold that script up on a slow connection. Keep in step with the files that src/stage loads. */
 const FILES = ['tex/wood', 'tex/cloth', 'tex/cup-wrap',
   ...['vin-halftone', 'coffee-stain', 'lp-sk-pages', 'ju-gold', 'hw-sheet', 'lp-poster', 'nxt-label', 'whj-fan', 'lp-sk-word', 'zl-tag',
     'stamp-united', 'stamp-future', 'stamp-peace', 'note-a', 'fr-stickers', 'raw-face', 'raw-burger', 'raw-973', 'raw-fries', 'raw-cup', 'raw-made',
