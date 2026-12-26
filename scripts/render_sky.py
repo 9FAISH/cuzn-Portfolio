@@ -10,3 +10,13 @@ with sync_playwright() as p:
         g.add_style_tag(content='#app>*:not(#stage),#sky{display:none!important}'); g.wait_for_timeout(2500); print(name,g.evaluate('__z.st.clouds.size'))
         im=Image.open(io.BytesIO(g.screenshot(type='png'))).convert('RGB').resize(size,Image.LANCZOS); im.save(OUT+f'sky-{name}.webp',quality=q,method=6)
     b.close()
+
+# a thumbnail of each lives inside index.html and stands in until the picture arrives
+import base64, re
+from PIL import ImageFilter
+html = pathlib.Path(__file__).parent.parent / 'index.html'; page = html.read_text(encoding='utf-8')
+for name, w in (('wide', 168), ('tall', 96)):
+    im = Image.open(OUT + f'sky-{name}.webp').convert('RGB').filter(ImageFilter.GaussianBlur(5)); im = im.resize((w, round(w * im.height / im.width)), Image.LANCZOS)
+    f = io.BytesIO(); im.save(f, 'WEBP', quality=84, method=6)
+    page = re.sub(rf'(sky-{name}\.webp\)[^,;}}]*,url\()data:[^)]*', lambda m: m.group(1) + 'data:image/webp;base64,' + base64.b64encode(f.getvalue()).decode(), page)
+html.write_text(page, encoding='utf-8', newline='\n')
